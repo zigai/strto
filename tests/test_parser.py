@@ -3,6 +3,7 @@ import enum
 import fractions
 import math
 import pathlib
+import uuid
 from decimal import Decimal
 from fractions import Fraction
 
@@ -163,6 +164,25 @@ class TestFloat:
 class TestFraction:
     def test_simple(self, parser: StrToTypeParser):
         assert parser.parse("1/3", fractions.Fraction) == fractions.Fraction("1/3")
+
+    def test_from_float(self, parser: StrToTypeParser):
+        assert parser.parse(0.1, fractions.Fraction) == fractions.Fraction(1, 10)
+
+
+class TestDecimal:
+    def test_from_float(self, parser: StrToTypeParser):
+        assert parser.parse(0.1, Decimal) == Decimal("0.1")
+
+
+class TestBytearray:
+    def test_from_text(self, parser: StrToTypeParser):
+        assert parser.parse("abc", bytearray) == bytearray(b"abc")
+
+
+class TestUUID:
+    def test_from_text(self, parser: StrToTypeParser):
+        value = "12345678-1234-5678-1234-567812345678"
+        assert parser.parse(value, uuid.UUID) == uuid.UUID(value)
 
 
 class TestPath:

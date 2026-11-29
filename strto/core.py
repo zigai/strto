@@ -636,14 +636,17 @@ def get_parser(from_file: bool = True, *, allow_class_init: bool = False) -> Str
     import decimal
     import fractions
     import pathlib
+    import uuid
     from collections import Counter, OrderedDict, deque
 
     from strto.parsers import (
         ArrayParser,
         BoolParser,
+        BytesParser,
         Cast,
         DateParser,
         DatetimeParser,
+        ExactNumberParser,
         FloatParser,
         IntParser,
         IterableParser,
@@ -656,14 +659,12 @@ def get_parser(from_file: bool = True, *, allow_class_init: bool = False) -> Str
 
     DIRECTLY_CASTABLE_TYPES = [
         str,
-        decimal.Decimal,
-        fractions.Fraction,
         pathlib.Path,
         pathlib.PosixPath,
         pathlib.WindowsPath,
         pathlib.PureWindowsPath,
         pathlib.PurePosixPath,
-        bytearray,
+        uuid.UUID,
     ]
 
     ITERABLE_TYPES = [list, frozenset, deque, set, tuple]
@@ -683,6 +684,9 @@ def get_parser(from_file: bool = True, *, allow_class_init: bool = False) -> Str
     for t in ITERABLE_TYPES:
         parser.add(t, IterableParser(t, from_file=from_file))
 
+    parser.add(decimal.Decimal, ExactNumberParser(decimal.Decimal))
+    parser.add(fractions.Fraction, ExactNumberParser(fractions.Fraction))
+    parser.add(bytearray, BytesParser(bytearray))
     parser.extend(
         {
             int: IntParser(),

@@ -3,6 +3,8 @@ import ast
 import datetime
 import json
 import shlex
+from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -441,3 +443,33 @@ def test_array_parser_get_type_code_none() -> None:
 
 def test_array_parser_get_type_code_unknown() -> None:
     assert parsers.ArrayParser.get_type_code(str) is None
+
+
+def test_exact_number_parser_uses_float_repr() -> None:
+    assert parsers.ExactNumberParser(Decimal)(0.1) == Decimal("0.1")
+    assert parsers.ExactNumberParser(Fraction)(0.1) == Fraction(1, 10)
+
+
+def test_bytes_parser_encodes_text() -> None:
+    parser = parsers.BytesParser(bytearray)
+    assert parser(" abc ") == bytearray(b" abc ")
+    assert parser(b"abc") == bytearray(b"abc")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([65, 66], b"AB"),
+        ((65, 66), b"AB"),
+        (3, b"\x00\x00\x00"),
+        (memoryview(b"AB"), b"AB"),
+    ],
+)
+def test_bytes_parser_accepts_constructor_inputs(value, expected: bytes) -> None:
+    assert parsers.BytesParser(bytearray)(value) == bytearray(expected)
+
+
+@pytest.mark.parametrize("value", [1.5, None, [300], -1])
+def test_bytes_parser_rejects_values_the_constructor_rejects(value) -> None:
+    with pytest.raises((TypeError, ValueError), match="could not parse"):
+        parsers.BytesParser(bytearray)(value)

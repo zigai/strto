@@ -7,6 +7,7 @@ import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
 
@@ -20,6 +21,8 @@ NumericType = TypeVar("NumericType", int, float)
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonMapping: TypeAlias = dict[str, JsonValue]
+BytesType = TypeVar("BytesType", bytes, bytearray)
+ExactNumberType = TypeVar("ExactNumberType", Decimal, Fraction)
 
 ITER_SEP = ","
 SLICE_SEP = ":"
@@ -211,6 +214,51 @@ class Cast(ParserBase[ParseResultType]):
             return constructor(value)
         except Exception as e:
             raise ValueError(fmt_parser_err(value, self.t)) from e
+
+
+class ExactNumberParser(Cast[ExactNumberType]):
+    """Cast a value to `Decimal` or `Fraction`, converting floats through their shortest repr."""
+
+    def parse(self, value: ParseInput) -> ExactNumberType:
+        if isinstance(value, float):
+            value = repr(value)
+
+        return super().parse(value)
+
+
+class BytesParser(ParserBase[BytesType]):
+    """
+    Convert text to a bytes-like value by encoding it, and other values with the type's constructor.
+
+    Args:
+        t (type): `bytes` or `bytearray`.
+        encoding (str): The encoding used for text input.
+    """
+
+    def __init__(self, t: type[BytesType], encoding: str = "utf-8") -> None:
+        self.t = t
+        self.encoding = encoding
+
+    def clean(self, value: ParseInput) -> ParseInput:
+        return value
+
+    def parse(self, value: ParseInput) -> BytesType:
+        if isinstance(value, self.t):
+            return value
+        if isinstance(value, str):
+            try:
+                return self.t(value, self.encoding)
+            except UnicodeEncodeError as e:
+                raise ValueError(
+                    fmt_parser_err(value, self.t, f"not encodable as {self.encoding}")
+                ) from e
+
+        try:
+            return self.t(value)
+        except TypeError as e:
+            raise TypeError(fmt_parser_err(value, self.t, "expected text, bytes or ints")) from e
+        except ValueError as e:
+            raise ValueError(fmt_parser_err(value, self.t, str(e))) from e
 
 
 class IterableParser(ParserBase[IterableType]):
@@ -877,9 +925,11 @@ __all__ = [
     "ITER_SEP",
     "ArrayParser",
     "BoolParser",
+    "BytesParser",
     "Cast",
     "DateParser",
     "DatetimeParser",
+    "ExactNumberParser",
     "FloatParser",
     "IntParser",
     "IterableParser",
