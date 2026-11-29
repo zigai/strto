@@ -7,6 +7,7 @@ import dataclasses
 import enum
 import functools
 import inspect
+import operator
 import sys
 import typing
 from collections.abc import Callable, Mapping
@@ -48,6 +49,8 @@ _NO_REPEATED_ITEM = object()
 _NONE_TYPE = type(None)
 _BUILTIN_COLLECTION_TYPES = (list, dict, set, tuple, frozenset)
 _PASSTHROUGH_TYPES = (Any, object)
+# Errors that mean "this union member cannot parse the value", so the next member is tried.
+_MEMBER_PARSE_ERRORS = (ValueError, TypeError, KeyError, FileNotFoundError)
 _VARIADIC_PARAM_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
 
 
@@ -498,41 +501,69 @@ class StrToTypeParser:
     def _parse_enum(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum:
         if isinstance(value, t):
             return value
-        if issubclass(t, str):
-            return self._parse_string_enum(value, t)
+        if issubclass(t, enum.Flag) and isinstance(value, str) and "|" in value:
+            members = [self._parse_enum_member(part.strip(), t) for part in value.split("|")]
+            return functools.reduce(operator.or_, members)
 
-        return self._parse_non_string_enum(value, t)
+        return self._parse_enum_member(value, t)
 
-    def _parse_string_enum(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum:
-        try:
-            return t(value)
-        except (TypeError, ValueError):
-            try:
-                return t[value]
-            except KeyError as e:
-                self._raise_enum_parse_err(value, t, e)
-                raise
+    def _parse_enum_member(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum:
+        lookups = (
+            (self._enum_member_by_value, self._enum_member_by_name)
+            if issubclass(t, str)
+            else (
+                self._enum_member_by_name,
+                self._enum_member_by_value,
+                self._enum_member_by_parsed_value,
+            )
+        )
+        for lookup in lookups:
+            member = lookup(value, t)
+            if member is not None:
+                return member
 
-    def _parse_non_string_enum(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum:
-        try:
-            return t[value]
-        except KeyError:
-            try:
-                return t(value)
-            except (TypeError, ValueError) as e:
-                self._raise_enum_parse_err(value, t, e)
-                raise
-
-    def _raise_enum_parse_err(self, value: ParseInput, t: type[enum.Enum], exc: Exception) -> None:
         members = t.__members__
-        name_choices = list(members.keys())
+        name_choices = list(members)
         if issubclass(t, str):
             value_choices = [member.value for member in members.values()]
             detail = f"valid values: {value_choices}; valid names: {name_choices}"
         else:
             detail = f"valid choices: {name_choices}"
 
-        raise KeyError(fmt_parser_err(value, t, detail)) from exc
+        raise ValueError(fmt_parser_err(value, t, detail))
+
+    def _enum_member_by_name(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum | None:
+        return t.__members__.get(value) if isinstance(value, str) else None
+
+    def _enum_member_by_value(self, value: ParseInput, t: type[enum.Enum]) -> enum.Enum | None:
+        try:
+            return t(value)
+        except (ValueError, TypeError):
+            return None
+
+    def _enum_member_by_parsed_value(
+        self,
+        value: ParseInput,
+        t: type[enum.Enum],
+    ) -> enum.Enum | None:
+        if not isinstance(value, str):
+            return None
+
+        for member in t.__members__.values():
+            value_t = type(member.value)
+            parser = self._registered_parser(value_t)
+            if parser is None or value_t is str:
+                continue
+
+            try:
+                parsed = parser(value)
+            except _MEMBER_PARSE_ERRORS:
+                continue
+
+            if type(parsed) is value_t and parsed == member.value:
+                return member
+
+        return None
 
     def _is_dataclass_type(self, t: TypeAnnotation) -> bool:
         return inspect.isclass(t) and dataclasses.is_dataclass(t)

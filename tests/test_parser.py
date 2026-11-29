@@ -446,7 +446,7 @@ class TestEnum:
 
         assert parser.parse("A", MyEnum) == MyEnum.A
 
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError, match="valid choices"):
             parser.parse("D", MyEnum)
 
     @pytest.mark.skipif(not hasattr(enum, "StrEnum"), reason="StrEnum requires Python 3.11+")
@@ -460,10 +460,28 @@ class TestEnum:
         assert parser.parse("red", MyStrEnum) == MyStrEnum.RED
         assert parser.parse(MyStrEnum.RED, MyStrEnum) == MyStrEnum.RED
 
-        with pytest.raises(KeyError) as exc:
+        with pytest.raises(ValueError, match="valid values") as exc:
             parser.parse("nope", MyStrEnum)
 
         assert "red" in str(exc.value)
+
+    def test_int_enum_by_value_text(self, parser: StrToTypeParser):
+        class Level(enum.Enum):
+            LOW = 1
+            HIGH = 2
+
+        assert parser.parse("2", Level) is Level.HIGH
+        assert parser.parse(2, Level) is Level.HIGH
+
+    def test_flag_combined_names(self, parser: StrToTypeParser):
+        class Perm(enum.Flag):
+            R = 1
+            W = 2
+
+        assert parser.parse("R|W", Perm) == Perm.R | Perm.W
+
+        with pytest.raises(ValueError, match="valid choices"):
+            parser.parse("R|X", Perm)
 
 
 class TestLiteral:

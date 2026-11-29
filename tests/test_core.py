@@ -106,7 +106,7 @@ def test_parse_enum_success_and_error() -> None:
     parser.add(str, lambda v: v)
     assert parser.parse("RED", Choice) is Choice.RED
 
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="valid choices"):
         parser.parse("MISSING", Choice)
 
 
