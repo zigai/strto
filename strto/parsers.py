@@ -801,6 +801,24 @@ class NumberParser(ParserBase[NumericType]):
         """Convert value to the appropriate numeric type. To be implemented by subclasses."""
         raise NotImplementedError
 
+    def _eval_expression(self, value: str, target: type) -> int | float:
+        try:
+            result = self._eval_node(self._parse_expression(value))
+        except (SyntaxError, TypeError, NameError) as e:
+            raise ValueError(fmt_parser_err(value, target, "invalid expression or name")) from e
+        except ZeroDivisionError as e:
+            raise ValueError(fmt_parser_err(value, target, "division by zero")) from e
+
+        if isinstance(result, bool) or not isinstance(result, (int, float)):
+            raise ValueError(  # noqa: TRY004
+                fmt_parser_err(value, target, "expression does not evaluate to a real number")
+            )
+
+        return result
+
+    def _parse_expression(self, value: str) -> ast.expr:
+        return ast.parse(value, mode="eval").body
+
     def _eval_node(self, node: ast.expr) -> NumericType:
         """Safely evaluate an AST node with limited operations."""
         match node:
@@ -862,13 +880,9 @@ class IntParser(NumberParser[int]):
 
         if self.allow_expressions and isinstance(value, str):
             value = value.replace("^", "**")
-
-            try:
-                result = self._eval_node(self._parse_expression(value))
-            except (SyntaxError, TypeError, NameError) as err:
-                raise ValueError(fmt_parser_err(value, int, "invalid expression or name")) from err
-            except ZeroDivisionError as err:
-                raise ZeroDivisionError(fmt_parser_err(value, int, "division by zero")) from err
+            result = self._eval_expression(value, int)
+            if isinstance(result, float) and not float(result).is_integer():
+                raise ValueError(fmt_parser_err(value, int, "expression is not a whole number"))
 
             return self._convert_result(result)
 
@@ -882,7 +896,13 @@ class IntParser(NumberParser[int]):
                 if literal is None:
                     raise TypeError("numeric literal has no source location")
 
-                constant.value = int(Decimal(literal))
+                number = Decimal(literal)
+                if number != number.to_integral_value():
+                    raise ValueError(
+                        fmt_parser_err(value, int, f"{literal!r} is not a whole number")
+                    )
+
+                constant.value = int(number)
 
         return node.body
 
@@ -956,18 +976,7 @@ class FloatParser(NumberParser[float]):
 
         if self.allow_expressions and isinstance(value, str):
             value = value.replace("^", "**")
-
-            try:
-                node = ast.parse(value, mode="eval")
-                result = self._eval_node(node.body)
-            except (SyntaxError, TypeError, NameError) as err:
-                raise ValueError(
-                    fmt_parser_err(value, float, "invalid expression or name")
-                ) from err
-            except ZeroDivisionError as err:
-                raise ZeroDivisionError(fmt_parser_err(value, float, "division by zero")) from err
-
-            return self._convert_result(result)
+            return self._convert_result(self._eval_expression(value, float))
 
         raise ValueError(fmt_parser_err(value, float, "invalid float value"))
 

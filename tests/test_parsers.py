@@ -614,6 +614,17 @@ def test_datetime_parsers_return_instances_unchanged(parser: parsers.ParserBase,
     assert parser(value) is value
 
 
+@pytest.mark.parametrize("value", ["1e-3", "15e-1", "2**-1"])
+def test_int_parser_rejects_non_integral_values(value: str) -> None:
+    with pytest.raises(ValueError, match="whole number"):
+        parsers.IntParser()(value)
+
+
+def test_float_parser_non_real_expression_is_parse_error() -> None:
+    with pytest.raises(ValueError, match="real number"):
+        parsers.FloatParser()("(-8)**0.5")
+
+
 def test_exact_number_parser_uses_float_repr() -> None:
     assert parsers.ExactNumberParser(Decimal)(0.1) == Decimal("0.1")
     assert parsers.ExactNumberParser(Fraction)(0.1) == Fraction(1, 10)

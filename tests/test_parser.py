@@ -79,14 +79,17 @@ class TestInt:
         assert parser.parse("10+5+2", int) == 17
 
     def test_division_by_zero(self, parser: StrToTypeParser):
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("10/0", int)
 
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("5//0", int)
 
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("10%0", int)
+
+    def test_union_with_float_keeps_fractional_exponent(self, parser: StrToTypeParser):
+        assert parser.parse("1e-3", int | float) == 0.001
 
 
 class TestFloat:
@@ -139,13 +142,13 @@ class TestFloat:
         assert parser.parse("10+5+2", float) == 17.0
 
     def test_division_by_zero(self, parser: StrToTypeParser):
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("10/0", float)
 
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("5//0", float)
 
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ValueError, match="division by zero"):
             parser.parse("10%0", float)
 
     def test_constants(self, parser: StrToTypeParser):
