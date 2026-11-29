@@ -10,7 +10,7 @@ import inspect
 import operator
 import sys
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any, ClassVar, Generic, Protocol, TypeGuard, TypeVar, get_type_hints, overload
 
 from objinspect import Class, Parameter
@@ -56,13 +56,47 @@ _VARIADIC_PARAM_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR
 
 class PydanticV2Field(Protocol):
     annotation: TypeAnnotation
+    alias: str | None
+    validation_alias: ParseInput
 
 
 class PydanticV2Model(Protocol):
+    model_config: ClassVar[Mapping[str, Any]]
     model_fields: ClassVar[Mapping[str, PydanticV2Field]]
 
     @classmethod
-    def model_validate(cls, obj: Mapping[str, ParseInput]) -> ParsedValue: ...
+    def model_validate(cls, obj: ParseInput) -> ParsedValue: ...
+
+
+@dataclasses.dataclass
+class _KeyMatch:
+    ignored: int = 0
+    matched: int = 0
+
+    def add(self, other: _KeyMatch) -> None:
+        self.ignored += other.ignored
+        self.matched += other.matched
+
+
+def _has_key(container: ParseInput, key: str | int) -> bool:
+    if isinstance(container, Mapping):
+        return isinstance(key, str) and key in container
+
+    return (
+        isinstance(container, (list, tuple))
+        and isinstance(key, int)
+        and -len(container) <= key < len(container)
+    )
+
+
+def _has_path(container: ParseInput, path: tuple[str | int, ...]) -> bool:
+    for key in path:
+        if not _has_key(container, key):
+            return False
+
+        container = container[key]
+
+    return True
 
 
 def _tuple_item_types(
@@ -463,10 +497,32 @@ class StrToTypeParser:
         )
 
     def _parse_union(self, value: ParseInput, t: type[T]) -> ParsedValue:
-        for member_t in type_args(t):
+        """
+        Return the first member that parses the value.
+
+        For mapping input, a model member that ignores some of the keys, counted through nested
+        models, is used only when no member reads all of them. Among such members, the one that
+        ignores the fewest keys wins, then the one that reads the most.
+        """
+        members = type_args(t)
+        mapping = self._union_input_mapping(value, members)
+        best = _PARSE_MISSING
+        best_rank: tuple[int, int] | None = None
+        for member_t in members:
             parsed = self._try_parse_union_value(value, member_t)
-            if parsed is not _PARSE_MISSING:
+            if parsed is _PARSE_MISSING:
+                continue
+
+            match = None if mapping is None else self._key_match(mapping, member_t)
+            if match is None or match.ignored == 0:
                 return parsed
+
+            rank = (-match.ignored, match.matched)
+            if best_rank is None or rank > best_rank:
+                best, best_rank = parsed, rank
+
+        if best is not _PARSE_MISSING:
+            return best
 
         tried = ", ".join(getattr(item_t, "__name__", str(item_t)) for item_t in type_args(t))
 
@@ -475,8 +531,128 @@ class StrToTypeParser:
     def _try_parse_union_value(self, value: ParseInput, t: TypeAnnotation) -> ParsedValue:
         try:
             return self.parse(value, t)
-        except (ValueError, TypeError, KeyError):
+        except _MEMBER_PARSE_ERRORS:
             return _PARSE_MISSING
+
+    def _union_input_mapping(
+        self,
+        value: ParseInput,
+        members: tuple[TypeAnnotation, ...],
+    ) -> Mapping[ParseInput, ParseInput] | None:
+        if all(self._accepted_fields(member_t) is None for member_t in members):
+            return None
+        if isinstance(value, Mapping):
+            return value
+        if not isinstance(value, (str, bytes, bytearray)):
+            return None
+
+        try:
+            return load_mapping_value(value, from_file=self.from_file)
+        except _MEMBER_PARSE_ERRORS:
+            return None
+
+    def _key_match(
+        self,
+        mapping: Mapping[ParseInput, ParseInput],
+        t: TypeAnnotation,
+    ) -> _KeyMatch | None:
+        """Count the keys of `mapping` that model `t` reads and ignores, through nested models."""
+        fields = self._accepted_fields(t)
+        if fields is None:
+            return None
+
+        match = _KeyMatch()
+        for key, item in mapping.items():
+            if key not in fields:
+                match.ignored += 1
+                continue
+
+            match.matched += 1
+            nested = self._nested_key_match(item, fields[key])
+            if nested is not None:
+                match.add(nested)
+
+        return match
+
+    def _nested_key_match(self, value: ParseInput, t: TypeAnnotation) -> _KeyMatch | None:
+        parser, t = self._resolve_type(t)
+        if parser is not None:
+            return None
+        if is_union_type(t):
+            matches = [
+                match
+                for member_t in type_args(t)
+                if (match := self._nested_key_match(value, member_t)) is not None
+            ]
+            return min(matches, key=lambda match: (match.ignored, -match.matched), default=None)
+        if isinstance(value, Mapping):
+            return self._key_match(value, t)
+        if isinstance(value, (list, tuple)) and is_generic_alias(t):
+            return self._items_key_match(value, t)
+
+        return None
+
+    def _items_key_match(self, items: list | tuple, t: TypeAnnotation) -> _KeyMatch | None:
+        sub_t = type_args(t)
+        homogeneous = len(sub_t) == 1 or (len(sub_t) == 2 and sub_t[1] is Ellipsis)
+        if is_mapping_type(type_origin(t)) or not homogeneous:
+            return None
+
+        total: _KeyMatch | None = None
+        for item in items:
+            match = self._nested_key_match(item, sub_t[0])
+            if match is not None:
+                total = total or _KeyMatch()
+                total.add(match)
+
+        return total
+
+    def _accepted_fields(self, t: TypeAnnotation) -> dict[ParseInput, TypeAnnotation] | None:
+        """Map the input keys a model type reads to their types, or None for non-keyed types."""
+        parser, t = self._resolve_type(t)
+        if parser is not None:
+            return None
+        if self._is_dataclass_type(t):
+            return self._dataclass_field_types(t)[0]
+        if self._is_pydantic_v2_model(t):
+            if self._is_pydantic_root_model(t):
+                return None
+
+            return self._pydantic_accepted_fields(t)
+        if self.allow_class_init and self._is_class_init_parsable(t):
+            return self._class_init_accepted_fields(t)
+
+        return None
+
+    def _pydantic_accepted_fields(self, t: type[PydanticV2Model]) -> dict[ParseInput, Any]:
+        fields: dict[ParseInput, TypeAnnotation] = {}
+        for field_t, paths in self._pydantic_field_paths(t):
+            for path in paths:
+                fields.setdefault(path[0], field_t if len(path) == 1 else Any)
+
+        return fields
+
+    def _class_init_accepted_fields(
+        self,
+        t: type[Any],
+    ) -> dict[ParseInput, TypeAnnotation] | None:
+        if typing.is_typeddict(t):
+            return dict(get_type_hints(t, include_extras=True))
+        if issubclass(t, tuple) and hasattr(t, "_fields"):
+            hints = self._get_type_hints_for_class(t)
+            return {name: hints.get(name, Any) for name in t._fields}
+
+        params = self._get_init_params(t)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            return None
+
+        init_hints = self._get_init_type_hints(t)
+        class_hints = self._get_type_hints_for_class(t)
+        return {
+            p.name: self._resolve_class_init_param_type(p, init_hints, class_hints, t)
+            for p in params
+            if p.kind != inspect.Parameter.VAR_POSITIONAL
+        }
 
     def _parse_special(self, value: ParseInput, t: TypeAnnotation) -> ParsedValue:
         """Parse enum or literal."""
@@ -610,27 +786,21 @@ class StrToTypeParser:
                 annotations = dict(getattr(t, "__annotations__", {}) or {})
                 return self._resolve_string_annotations(annotations, t)
 
+    def _get_init_type_hints(self, t: type[Any]) -> dict[str, Any]:
+        try:
+            return get_type_hints(t.__init__, include_extras=True)
+        except (TypeError, NameError, AttributeError):
+            return {}
+
     def _resolve_string_annotations(
         self,
         annotations: Mapping[str, Any],
         t: type[Any],
     ) -> dict[str, Any]:
-        module = sys.modules.get(t.__module__)
-        module_ns = vars(module) if module is not None else {}
-        resolved: dict[str, Any] = {}
-        for name, annotation in annotations.items():
-            if isinstance(annotation, str):
-                if annotation in module_ns:
-                    resolved[name] = module_ns[annotation]
-                    continue
-
-                builtin = getattr(builtins, annotation, None)
-                if builtin is not None:
-                    resolved[name] = builtin
-                    continue
-            resolved[name] = annotation
-
-        return resolved
+        return {
+            name: self._resolve_annotation(annotation, t)
+            for name, annotation in annotations.items()
+        }
 
     def _resolve_annotation(self, annotation: TypeAnnotation, t: type[Any]) -> TypeAnnotation:
         if isinstance(annotation, typing.ForwardRef):
@@ -648,117 +818,253 @@ class StrToTypeParser:
 
         return annotation
 
+    def _parse_fields(
+        self,
+        value: ParseInput,
+        t: TypeAnnotation,
+        mapping: Mapping[ParseInput, ParseInput],
+        field_types: Mapping[str, TypeAnnotation],
+        required: Collection[str],
+    ) -> dict[str, ParsedValue]:
+        missing = [name for name in field_types if name in required and name not in mapping]
+        if missing:
+            raise ValueError(
+                fmt_parser_err(value, t, f"missing required fields: {', '.join(missing)}")
+            )
+
+        return {
+            name: self.parse(mapping[name], field_t)
+            for name, field_t in field_types.items()
+            if name in mapping
+        }
+
     def _parse_dataclass(self, value: ParseInput, t: type[T]) -> T:
-        mapping = load_mapping_value(value, from_file=self.from_file)
-        params = self._get_init_params(t)
+        if isinstance(value, t):
+            return value
+
+        mapping = load_mapping_value(value, t, from_file=self.from_file)
+        field_types, required = self._dataclass_field_types(t)
+        return t(**self._parse_fields(value, t, mapping, field_types, required))
+
+    def _dataclass_field_types(self, t: type[Any]) -> tuple[dict[str, TypeAnnotation], list[str]]:
+        """Return the init field types of dataclass `t` and the names of its required fields."""
         hints = self._get_type_hints_for_class(t)
-
-        parsed_kwargs: dict[str, Any] = {}
-        missing: list[str] = []
-
-        for param in params:
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        field_types: dict[str, TypeAnnotation] = {}
+        required: list[str] = []
+        for param in self._get_init_params(t):
+            if param.kind in _VARIADIC_PARAM_KINDS:
                 continue
 
             param_type = hints.get(param.name, param.type)
-            if param_type is OBJ_EMPTY:
-                param_type = Any
+            field_types[param.name] = Any if param_type is OBJ_EMPTY else param_type
+            if param.default is OBJ_EMPTY:
+                required.append(param.name)
 
-            if param.name in mapping:
-                parsed_kwargs[param.name] = self._parse_model_value(
-                    mapping[param.name],
-                    param_type,
-                )
-            elif param.default is OBJ_EMPTY:
-                missing.append(param.name)
-
-        if missing:
-            raise ValueError(
-                fmt_parser_err(
-                    value,
-                    t,
-                    f"missing required fields: {', '.join(missing)}",
-                )
-            )
-
-        return t(**parsed_kwargs)
+        return field_types, required
 
     def _parse_pydantic_v2(self, value: ParseInput, t: type[PydanticV2Model]) -> ParsedValue:
-        mapping = load_mapping_value(value, from_file=self.from_file)
+        if isinstance(value, t):
+            return value
+        if self._is_pydantic_root_model(t):
+            return t.model_validate(
+                self._parse_pydantic_value(value, t.model_fields["root"].annotation)
+            )
 
-        field_types = {name: field.annotation for name, field in t.model_fields.items()}
-
-        parsed: dict[str, Any] = {}
-        for name, raw in mapping.items():
-            if name not in field_types:
-                parsed[name] = raw
-                continue
-
-            field_type = field_types.get(name, Any)
-            parsed[name] = self._parse_model_value(raw, field_type)
+        parsed: ParseInput = dict(load_mapping_value(value, t, from_file=self.from_file))
+        for field_t, paths in self._pydantic_field_paths(t):
+            path = next((path for path in paths if _has_path(parsed, path)), None)
+            if path is not None:
+                parsed = self._parse_pydantic_path_value(parsed, path, field_t)
 
         return t.model_validate(parsed)
 
-    def _parse_model_value(self, raw: ParseInput, field_type: TypeAnnotation) -> ParsedValue:
-        field_type = unwrap_type(field_type)
-        if field_type in (Any, OBJ_EMPTY):
-            return raw
-        if field_type in _BUILTIN_COLLECTION_TYPES and isinstance(raw, field_type):
-            return raw
+    def _parse_pydantic_path_value(
+        self,
+        container: ParseInput,
+        path: tuple[str | int, ...],
+        field_type: TypeAnnotation,
+    ) -> ParsedValue:
+        """Return a copy of `container` with the value at existing `path` parsed as `field_type`."""
+        if not path:
+            return self._parse_pydantic_value(container, field_type)
 
-        return self.parse(raw, field_type)
+        key, rest = path[0], path[1:]
+        if isinstance(key, str):  # an existing path has string keys only into mappings
+            return {
+                **container,
+                key: self._parse_pydantic_path_value(container[key], rest, field_type),
+            }
+
+        items = list(container)
+        items[key] = self._parse_pydantic_path_value(items[key], rest, field_type)
+        return tuple(items) if isinstance(container, tuple) else items
+
+    def _parse_pydantic_value(self, raw: ParseInput, field_type: TypeAnnotation) -> ParsedValue:
+        if not self.is_supported(field_type):
+            return raw  # pydantic validates types strto has no parser for
+
+        try:
+            return self.parse(raw, field_type)
+        except _MEMBER_PARSE_ERRORS:
+            if self._is_supported(field_type, set(), every_union_member=True):
+                raise
+
+            return raw  # a union member strto cannot parse may still accept it in pydantic
+
+    def _pydantic_field_paths(
+        self,
+        t: type[PydanticV2Model],
+    ) -> list[tuple[TypeAnnotation, list[tuple[str | int, ...]]]]:
+        """Return each field's type and the input key paths pydantic reads it from, in order."""
+        alias_path = sys.modules["pydantic"].AliasPath
+        config = t.model_config
+        by_alias = config.get("validate_by_alias", True)
+        by_name = config.get("validate_by_name", config.get("populate_by_name", False))
+        fields: list[tuple[TypeAnnotation, list[tuple[str | int, ...]]]] = []
+        for name, field in t.model_fields.items():
+            alias = field.alias if field.validation_alias is None else field.validation_alias
+            paths: list[tuple[str | int, ...]] = []
+            if alias is not None and by_alias:
+                for choice in getattr(alias, "choices", [alias]):
+                    if isinstance(choice, str):
+                        paths.append((choice,))
+                    elif isinstance(choice, alias_path):
+                        paths.append(tuple(choice.path))
+            if alias is None or by_name:
+                paths.append((name,))
+
+            fields.append((field.annotation, paths))
+
+        return fields
+
+    def _is_pydantic_root_model(self, t: type[PydanticV2Model]) -> bool:
+        root_model = getattr(sys.modules["pydantic"], "RootModel", None)
+        return root_model is not None and issubclass(t, root_model)
 
     def _parse_class_init(self, value: ParseInput, t: type[T]) -> T:
-        mapping = load_mapping_value(value, from_file=self.from_file)
+        if typing.is_typeddict(t):
+            mapping = load_mapping_value(value, t, from_file=self.from_file)
+            return self._parse_typed_dict(value, t, mapping)
+        if isinstance(value, t):
+            return value
+
+        mapping = load_mapping_value(value, t, from_file=self.from_file)
+        if issubclass(t, tuple) and hasattr(t, "_fields"):
+            return self._parse_named_tuple(value, t, mapping)
+
+        return self._parse_init_args(value, t, mapping)
+
+    def _parse_init_args(
+        self,
+        value: ParseInput,
+        t: type[T],
+        mapping: Mapping[ParseInput, ParseInput],
+    ) -> T:
         params = self._get_init_params(t)
+        init_hints = self._get_init_type_hints(t)
         class_hints = self._get_type_hints_for_class(t)
-
-        accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params)
-        parsed_kwargs: dict[str, Any] = {}
-        missing: list[str] = []
-
+        field_types: dict[str, TypeAnnotation] = {}
+        required: list[str] = []
+        positional_only: list[Parameter] = []
+        var_keyword: Parameter | None = None
         for param in params:
-            if self._should_skip_init_param(param):
+            if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                var_keyword = param
                 continue
 
-            param_type = self._resolve_class_init_param_type(param, class_hints, t)
-            if param.name in mapping:
-                parsed_kwargs[param.name] = self._parse_model_value(
-                    mapping[param.name],
-                    param_type,
-                )
-                continue
-
-            if param.default is OBJ_EMPTY:
-                missing.append(param.name)
-
-        if missing:
-            raise ValueError(
-                fmt_parser_err(
-                    value,
-                    t,
-                    f"missing required fields: {', '.join(missing)}",
-                )
+            field_types[param.name] = self._resolve_class_init_param_type(
+                param, init_hints, class_hints, t
             )
+            if param.default is OBJ_EMPTY:
+                required.append(param.name)
 
-        if accepts_kwargs:
-            for key, raw in mapping.items():
-                if key in parsed_kwargs:
-                    continue
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                positional_only.append(param)
 
-                parsed_kwargs[key] = raw
+        kwargs = self._parse_fields(value, t, mapping, field_types, required)
+        args = self._pop_positional_args(kwargs, positional_only)
 
-        return t(**parsed_kwargs)
+        if var_keyword is not None:
+            extra_type = self._resolve_class_init_param_type(
+                var_keyword, init_hints, class_hints, t
+            )
+            extra = {key: raw for key, raw in mapping.items() if key not in field_types}
+            kwargs.update({key: self.parse(raw, extra_type) for key, raw in extra.items()})
 
-    def _should_skip_init_param(self, param: Parameter) -> bool:
-        return param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        return t(*args, **kwargs)
+
+    def _pop_positional_args(
+        self,
+        kwargs: dict[str, ParsedValue],
+        params: list[Parameter],
+    ) -> list[ParsedValue]:
+        """Move positional-only values out of `kwargs`, filling omitted ones with defaults."""
+        given = [index for index, param in enumerate(params) if param.name in kwargs]
+        if not given:
+            return []
+
+        return [
+            kwargs.pop(param.name) if param.name in kwargs else param.default
+            for param in params[: given[-1] + 1]
+        ]
+
+    def _parse_typed_dict(
+        self,
+        value: ParseInput,
+        t: type[T],
+        mapping: Mapping[ParseInput, ParseInput],
+    ) -> T:
+        field_types = get_type_hints(t, include_extras=True)
+        required = {
+            name
+            for name, hint in field_types.items()
+            if self._is_required_typed_dict_key(t, name, hint)
+        }
+        return t(**self._parse_fields(value, t, mapping, field_types, required))
+
+    def _is_required_typed_dict_key(self, t: type[Any], name: str, hint: TypeAnnotation) -> bool:
+        # `__required_keys__` misses `Required`/`NotRequired` written as postponed annotations,
+        # so an explicit qualifier in the evaluated hint takes precedence.
+        while (origin := typing.get_origin(hint)) is not None:
+            if origin is typing.Required:
+                return True
+            if origin is typing.NotRequired:
+                return False
+
+            unwrapped = unwrap_type_once(hint)
+            if unwrapped is hint:
+                break
+
+            hint = unwrapped
+
+        return name in t.__required_keys__
+
+    def _parse_named_tuple(
+        self,
+        value: ParseInput,
+        t: type[T],
+        mapping: Mapping[ParseInput, ParseInput],
+    ) -> T:
+        hints = self._get_type_hints_for_class(t)
+        fields: tuple[str, ...] = getattr(t, "_fields", ())
+        defaults: dict[str, Any] = getattr(t, "_field_defaults", {})
+        field_types = {name: hints.get(name, Any) for name in fields}
+        required = [name for name in fields if name not in defaults]
+
+        return t(**self._parse_fields(value, t, mapping, field_types, required))
 
     def _resolve_class_init_param_type(
         self,
         param: Parameter,
+        init_hints: Mapping[str, TypeAnnotation],
         class_hints: Mapping[str, TypeAnnotation],
         t: type[T],
     ) -> TypeAnnotation:
+        if param.name in init_hints:
+            return init_hints[param.name]
+
         param_type = param.type
         if param_type is OBJ_EMPTY:
             param_type = class_hints.get(param.name, Any)

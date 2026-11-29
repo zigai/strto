@@ -1,5 +1,6 @@
 import enum
 import json
+import pathlib
 import typing
 from collections.abc import Iterable, Mapping, Sequence
 
@@ -173,6 +174,16 @@ def test_parse_none_for_optional_returns_none(parser: StrToTypeParser) -> None:
     assert parser.parse(None, str | None) is None
     assert parser.parse(None, typing.Optional[int]) is None  # noqa: UP045
     assert get_parser(allow_class_init=True).parse(None, int | None) is None
+
+
+def test_parse_union_falls_back_after_member_parse_errors(
+    parser: StrToTypeParser, tmp_path: pathlib.Path
+) -> None:
+    missing = f"@{tmp_path / 'bob'}"
+    missing_pair = f"@{tmp_path / 'alice'},@bob"
+    assert parser.parse("1/0", int | str) == "1/0"
+    assert parser.parse(missing, list | str) == missing
+    assert parser.parse(missing_pair, list[str] | str) == missing_pair
 
 
 def test_parse_any_nested(parser: StrToTypeParser) -> None:
