@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import array
 import builtins
+import collections
 import dataclasses
 import enum
+import functools
 import inspect
 import sys
 import typing
@@ -30,11 +32,21 @@ from strto.parsers import (
     load_iterable_items,
     load_mapping_value,
 )
-from strto.utils import ParsedValue, ParseInput, TypeAnnotation, fmt_parser_err, unwrap_annotated
+from strto.utils import (
+    ParsedValue,
+    ParseInput,
+    TypeAnnotation,
+    fmt_parser_err,
+    unwrap_type,
+    unwrap_type_once,
+)
 
 T = TypeVar("T")
 _PARSE_MISSING = object()
+_NONE_TYPE = type(None)
 _BUILTIN_COLLECTION_TYPES = (list, dict, set, tuple, frozenset)
+_PASSTHROUGH_TYPES = (Any, object)
+_VARIADIC_PARAM_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
 
 
 class PydanticV2Field(Protocol):
@@ -88,65 +100,139 @@ class StrToTypeParser:
 
     def is_supported(self, t: TypeAnnotation) -> bool:
         """Check if a type is supported for parsing."""
-        t = unwrap_annotated(t)
+        return self._is_supported(t, set())
+
+    def _is_supported(
+        self,
+        t: TypeAnnotation,
+        seen: set[TypeAnnotation],
+        *,
+        every_union_member: bool = False,
+    ) -> bool:
+        """
+        Check `t` recursively.
+
+        A union is supported when any member is, or with `every_union_member`, only when all are.
+        """
+        check = functools.partial(
+            self._is_supported, seen=seen, every_union_member=every_union_member
+        )
         try:
-            if self._is_directly_supported(t):
+            parser, t = self._resolve_type(t)
+            if parser is not None:
+                return True
+            if self._is_directly_supported(t, seen, check):
                 return True
             if is_generic_alias(t):
-                return self._is_generic_supported(t)
+                return self._is_generic_supported(t, check)
             if is_union_type(t):
-                return self._is_union_supported(t)
+                members = (check(arg) for arg in type_args(t))
+                return all(members) if every_union_member else any(members)
         except (TypeError, ValueError):
             return False
 
         return False
 
-    def _is_directly_supported(self, t: TypeAnnotation) -> bool:
-        if self.parsers.get(t, None):
+    def _is_directly_supported(
+        self,
+        t: TypeAnnotation,
+        seen: set[TypeAnnotation],
+        check: Callable[[TypeAnnotation], bool],
+    ) -> bool:
+        if t in _PASSTHROUGH_TYPES or self._is_pydantic_v2_model(t):
             return True
-        if self._is_dataclass_type(t) or self._is_pydantic_v2_model(t):
-            return True
+        if self._is_dataclass_type(t):
+            return self._are_dataclass_fields_supported(t, seen, check)
         if self.allow_class_init and self._is_class_init_parsable(t):
             return True
         if is_direct_literal(t):
-            return True
+            return all(
+                type(choice) in LiteralParser.CHOICE_TYPES for choice in get_literal_choices(t)
+            )
 
         return inspect.isclass(t) and issubclass(t, enum.Enum)
 
-    def _is_generic_supported(self, t: TypeAnnotation) -> bool:
+    def _are_dataclass_fields_supported(
+        self,
+        t: type[Any],
+        seen: set[TypeAnnotation],
+        check: Callable[[TypeAnnotation], bool],
+    ) -> bool:
+        if t in seen:
+            return True
+
+        # `seen` holds only the dataclasses being checked, so recursive fields terminate while a
+        # failed check does not mark the dataclass as supported for later union members.
+        seen.add(t)
+        try:
+            hints = self._get_type_hints_for_class(t)
+            return all(
+                check(param_type)
+                for param in self._get_init_params(t)
+                if param.kind not in _VARIADIC_PARAM_KINDS
+                and (param_type := hints.get(param.name, param.type)) is not OBJ_EMPTY
+            )
+        finally:
+            seen.discard(t)
+
+    def _is_generic_supported(
+        self,
+        t: TypeAnnotation,
+        check: Callable[[TypeAnnotation], bool],
+    ) -> bool:
         base_t = type_origin(t)
         sub_t = type_args(t)
 
         if is_mapping_type(base_t):
-            if not self._is_constructible_generic_base(base_t):
+            item_types = self._mapping_item_types(base_t, sub_t)
+            if item_types is None or not self._is_constructible_generic_base(base_t):
                 return False
 
-            key_type, value_type = sub_t
+            return all(check(item_t) for item_t in item_types)
 
-            return self.is_supported(key_type) and self.is_supported(value_type)
+        if base_t is array.array:
+            item_t = sub_t[0] if sub_t else None
+            return item_t is None or (
+                inspect.isclass(item_t) and ArrayParser.get_type_code(item_t) is not None
+            )
 
         if is_iterable_type(base_t):
             if not self._is_constructible_generic_base(base_t):
                 return False
 
-            return self._is_iterable_alias_supported(base_t, sub_t)
+            return self._is_iterable_alias_supported(base_t, sub_t, check)
 
         return False
 
     def _is_constructible_generic_base(self, base_t: TypeAnnotation) -> bool:
         return callable(base_t) and not (inspect.isclass(base_t) and inspect.isabstract(base_t))
 
+    def _mapping_item_types(
+        self,
+        base_t: TypeAnnotation,
+        sub_t: tuple[TypeAnnotation, ...],
+    ) -> tuple[TypeAnnotation, TypeAnnotation] | None:
+        if inspect.isclass(base_t) and issubclass(base_t, collections.Counter):
+            return (sub_t[0], int) if len(sub_t) == 1 else None
+        if len(sub_t) != 2:
+            return None
+
+        key_type, value_type = sub_t
+
+        return key_type, value_type
+
     def _is_iterable_alias_supported(
         self,
         base_t: TypeAnnotation,
         sub_t: tuple[TypeAnnotation, ...],
+        check: Callable[[TypeAnnotation], bool],
     ) -> bool:
         if base_t is tuple:  # tuple[T] or tuple[T, ...] or fixed-length tuple[T1, T2, ...]
             return self._is_tuple_alias_supported(sub_t)
         if not sub_t:
             return False
 
-        return self.is_supported(sub_t[0])
+        return check(sub_t[0])
 
     def _is_tuple_alias_supported(self, sub_t: tuple[TypeAnnotation, ...]) -> bool:
         if not sub_t:
@@ -168,8 +254,10 @@ class StrToTypeParser:
     def parse(self, value: ParseInput, t: TypeAnnotation) -> ParsedValue: ...
 
     def parse(self, value: ParseInput, t: TypeAnnotation) -> ParsedValue:
-        t = unwrap_annotated(t)
-        if self._is_passthrough_collection_instance(value, t):
+        parser, t = self._resolve_type(t)
+        if parser is not None:
+            return parser(value)
+        if self._is_returned_unchanged(value, t):
             return value
 
         parsed = self._parse_known_type(value, t)
@@ -180,12 +268,46 @@ class StrToTypeParser:
 
         return self._parse_special(value, t)
 
+    def _resolve_type(
+        self,
+        t: TypeAnnotation,
+    ) -> tuple[Parser | Callable[[str], Any] | None, TypeAnnotation]:
+        """Unwrap `t` layer by layer until a registered parser or a plain type is found."""
+        while True:
+            parser = self._registered_parser(t)
+            if parser is not None:
+                return parser, t
+
+            unwrapped = unwrap_type_once(t)
+            if unwrapped is t:
+                return None, t
+
+            t = unwrapped
+
+    def _registered_parser(self, t: TypeAnnotation) -> Parser | Callable[[str], Any] | None:
+        try:
+            return self.parsers.get(t)
+        except TypeError:  # unhashable annotations, such as Annotated metadata holding a dict
+            return None
+
+    def _is_returned_unchanged(self, value: ParseInput, t: TypeAnnotation) -> bool:
+        if t in _PASSTHROUGH_TYPES:
+            return True
+        if value is None:
+            return self._admits_none(t)
+
+        return self._is_passthrough_collection_instance(value, t)
+
+    def _admits_none(self, t: TypeAnnotation) -> bool:
+        if t is None or t is _NONE_TYPE:
+            return True
+
+        return is_union_type(t) and any(unwrap_type(arg) is _NONE_TYPE for arg in type_args(t))
+
     def _is_passthrough_collection_instance(self, value: ParseInput, t: TypeAnnotation) -> bool:
         return t in _BUILTIN_COLLECTION_TYPES and isinstance(value, t)
 
     def _parse_known_type(self, value: ParseInput, t: TypeAnnotation) -> ParsedValue:
-        if parser := self.parsers.get(t, None):
-            return parser(value)
         if self._is_dataclass_type(t):
             return self._parse_dataclass(value, t)
         if self._is_pydantic_v2_model(t):
@@ -211,9 +333,11 @@ class StrToTypeParser:
             if not self._is_constructible_generic_base(base_t):
                 raise TypeError(fmt_parser_err(value, t, "unsupported abstract mapping type"))
 
-            key_type, value_type = sub_t
+            item_types = self._mapping_item_types(base_t, sub_t)
+            if item_types is None:
+                raise TypeError(fmt_parser_err(value, t, "unsupported mapping type arguments"))
 
-            return self._parse_mapping_alias(value, t, base_t, key_type, value_type)
+            return self._parse_mapping_alias(value, t, base_t, *item_types)
 
         if base_t is array.array:
             item_t = sub_t[0] if sub_t else None
@@ -389,7 +513,7 @@ class StrToTypeParser:
         if issubclass(t, enum.Enum):
             return False
 
-        return t not in _BUILTIN_COLLECTION_TYPES
+        return t is not _NONE_TYPE and t not in _BUILTIN_COLLECTION_TYPES
 
     def _get_init_params(self, t: type[Any]) -> list[Parameter]:
         cls_info = Class(t)
@@ -496,7 +620,7 @@ class StrToTypeParser:
         return t.model_validate(parsed)
 
     def _parse_model_value(self, raw: ParseInput, field_type: TypeAnnotation) -> ParsedValue:
-        field_type = unwrap_annotated(field_type)
+        field_type = unwrap_type(field_type)
         if field_type in (Any, OBJ_EMPTY):
             return raw
         if field_type in _BUILTIN_COLLECTION_TYPES and isinstance(raw, field_type):

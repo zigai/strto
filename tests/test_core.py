@@ -167,3 +167,40 @@ def test_parse_bare_array_infers_from_values(parser: StrToTypeParser) -> None:
     result = parser.parse("1,2,3", array.array)
     assert result.typecode == "l"
     assert list(result) == [1, 2, 3]
+
+
+def test_parse_none_for_optional_returns_none(parser: StrToTypeParser) -> None:
+    assert parser.parse(None, str | None) is None
+    assert parser.parse(None, typing.Optional[int]) is None  # noqa: UP045
+    assert get_parser(allow_class_init=True).parse(None, int | None) is None
+
+
+def test_parse_any_nested(parser: StrToTypeParser) -> None:
+    assert parser.parse('{"a": [1]}', dict[str, typing.Any]) == {"a": [1]}
+    assert parser.parse("a,b", list[typing.Any]) == ["a", "b"]
+    assert parser.parse("x", typing.Any | None) == "x"
+    assert parser.is_supported(dict[str, typing.Any])
+
+
+def test_parse_object_passes_values_through(parser: StrToTypeParser) -> None:
+    item = object()
+    assert parser.parse('[1, "x"]', list[object]) == [1, "x"]
+    assert parser.parse('{"a": [1]}', dict[str, object]) == {"a": [1]}
+    assert parser.parse(item, object) is item
+    assert parser.is_supported(object)
+    assert parser.is_supported(list[object])
+
+
+def test_custom_parser_for_annotated_type_takes_priority() -> None:
+    port = typing.Annotated[int, "port"]
+    parser = get_parser()
+    parser.add(port, lambda value: int(value) + 1000)
+    assert parser.parse("80", port) == 1080
+    assert parser.parse("1,2", list[port]) == [1001, 1002]
+    assert parser.parse("80", int) == 80
+
+
+def test_unhashable_annotated_metadata(parser: StrToTypeParser) -> None:
+    annotated = typing.Annotated[int, {"unit": "s"}]
+    assert parser.parse("5", annotated) == 5
+    assert parser.is_supported(annotated)

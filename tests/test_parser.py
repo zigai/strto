@@ -352,6 +352,10 @@ class TestDict:
         assert result == t(a=1)
         assert type(result) is t
 
+    def test_counter_with_key_type(self, parser: StrToTypeParser):
+        assert parser.parse('{"a": "2"}', Counter[str]) == Counter(a=2)
+        assert parser.is_supported(Counter[str])
+
     def test_str_union_int_float(self, parser: StrToTypeParser):
         assert parser.parse('{"a":1,"b":2.5,"c":3.1}', dict[str, int | float]) == {
             "a": 1,
@@ -573,6 +577,15 @@ class TestIsSupported:
         assert parser.is_supported(Literal[1, 2, 3]) is True
         assert parser.is_supported(Literal["a", "b", "c"]) is True
         assert parser.is_supported(Literal[True, False]) is True
+        assert parser.is_supported(Literal[b"x"]) is True
+
+    def test_literal_of_enum_member_is_unsupported(self, parser: StrToTypeParser):
+        from typing import Literal
+
+        class Color(enum.Enum):
+            RED = 1
+
+        assert parser.is_supported(Literal[Color.RED]) is False
 
     def test_enum_types(self, parser: StrToTypeParser):
         import enum
@@ -586,5 +599,4 @@ class TestIsSupported:
 
     def test_unsupported_types(self, parser: StrToTypeParser):
         assert parser.is_supported(type) is False
-        assert parser.is_supported(object) is False
         assert parser.is_supported(None) is False
