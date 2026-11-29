@@ -61,7 +61,7 @@ def test_is_supported_handles_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_parse_alias_mapping_error() -> None:
     parser = core.StrToTypeParser({int: int, str: str, dict: dict})
-    with pytest.raises(ValueError, match="expected JSON string for mapping"):
+    with pytest.raises(ValueError, match="invalid JSON object"):
         parser.parse("{", dict[str, int])
 
 

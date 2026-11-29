@@ -4,6 +4,7 @@ import fractions
 import math
 import pathlib
 import uuid
+from collections import Counter, OrderedDict, deque
 from decimal import Decimal
 from fractions import Fraction
 
@@ -212,6 +213,37 @@ class TestList:
     def test_str(self, parser: StrToTypeParser):
         assert parser.parse("1,2,3,4,5", list[str]) == ["1", "2", "3", "4", "5"]
 
+    def test_empty_and_whitespace(self, parser: StrToTypeParser):
+        assert parser.parse("", list) == []
+        assert parser.parse(" ", list[int]) == []
+
+    def test_bracket_leading_text_is_split(self, parser: StrToTypeParser):
+        assert parser.parse("[WIP] fix,docs", list[str]) == ["[WIP] fix", "docs"]
+
+    def test_bytes_are_decoded_as_text(self, parser: StrToTypeParser):
+        assert parser.parse(b"1,2", list[int]) == [1, 2]
+        assert parser.parse(b"1,2", list) == ["1", "2"]
+
+    def test_typed_list_from_line_file(self, parser: StrToTypeParser, tmp_path: pathlib.Path):
+        path = tmp_path / "ids.txt"
+        path.write_text("1\n2\n3\n")
+        assert parser.parse(f"@{path}", list[int]) == [1, 2, 3]
+
+    def test_bare_list_from_json_file(self, parser: StrToTypeParser, tmp_path: pathlib.Path):
+        path = tmp_path / "ids.json"
+        path.write_text("[1, 2, 3]")
+        assert parser.parse(f"@{path}", list) == [1, 2, 3]
+
+    def test_json_object_file_is_rejected(self, parser: StrToTypeParser, tmp_path: pathlib.Path):
+        path = tmp_path / "object.json"
+        path.write_text('{"a": 1}')
+        with pytest.raises(TypeError, match="expected list in file"):
+            parser.parse(f"@{path}", list[str])
+
+    def test_missing_file_is_parse_error(self, parser: StrToTypeParser, tmp_path: pathlib.Path):
+        with pytest.raises(FileNotFoundError, match="file not found"):
+            parser.parse(f"@{tmp_path / 'alice'},@bob", list[str])
+
     def test_fraction(self, parser: StrToTypeParser):
         assert parser.parse("1/2,2/2,3/2,4/2,5/2", list[Fraction]) == [
             Fraction(1, 2),
@@ -247,6 +279,12 @@ class TestTuple:
     def test_fixed_length_mismatch_raises(self, parser: StrToTypeParser):
         with pytest.raises(ValueError, match="expected 3 items"):
             parser.parse("1,2", tuple[int, str, int])
+
+
+class TestBareIterables:
+    @pytest.mark.parametrize("t", [tuple, set, frozenset, deque, list])
+    def test_iterable_input_is_converted_item_by_item(self, parser: StrToTypeParser, t: type):
+        assert parser.parse(("a,b", 2), t) == t(["a,b", 2])
 
 
 class TestSet:
@@ -294,6 +332,22 @@ class TestDict:
             "b": 2.5,
             "c": 3.1,
         }
+
+    def test_typed_dict_from_file(self, parser: StrToTypeParser, tmp_path: pathlib.Path):
+        path = tmp_path / "limits.json"
+        path.write_text('{"a": 1}')
+        assert parser.parse(f"@{path}", dict) == {"a": 1}
+        assert parser.parse(f"@{path}", dict[str, int]) == {"a": 1}
+
+    def test_key_value_text(self, parser: StrToTypeParser):
+        assert parser.parse("a=1 b=2", dict[str, int]) == {"a": 1, "b": 2}
+        assert parser.parse("a=1", dict) == {"a": "1"}
+
+    @pytest.mark.parametrize("t", [OrderedDict, Counter])
+    def test_mapping_input_for_dict_subclasses(self, parser: StrToTypeParser, t: type):
+        result = parser.parse({"a": 1}, t)
+        assert result == t(a=1)
+        assert type(result) is t
 
     def test_str_union_int_float(self, parser: StrToTypeParser):
         assert parser.parse('{"a":1,"b":2.5,"c":3.1}', dict[str, int | float]) == {

@@ -5,10 +5,9 @@ import builtins
 import dataclasses
 import enum
 import inspect
-import json
 import sys
 import typing
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Generic, Protocol, TypeGuard, TypeVar, get_type_hints, overload
 
 from objinspect import Class, Parameter
@@ -25,10 +24,10 @@ from objinspect.typing import (
 )
 
 from strto.parsers import (
-    ITER_SEP,
+    ArrayParser,
     LiteralParser,
     Parser,
-    load_data_from_file,
+    load_iterable_items,
     load_mapping_value,
 )
 from strto.utils import ParsedValue, ParseInput, TypeAnnotation, fmt_parser_err, unwrap_annotated
@@ -217,11 +216,10 @@ class StrToTypeParser:
             return self._parse_mapping_alias(value, t, base_t, key_type, value_type)
 
         if base_t is array.array:
-            from strto.parsers import ArrayParser
-
             item_t = sub_t[0] if sub_t else None
             type_code = ArrayParser.get_type_code(item_t if inspect.isclass(item_t) else None)
             parser = ArrayParser(type_code=type_code)
+
             return parser(value)
 
         if is_iterable_type(base_t):
@@ -241,7 +239,7 @@ class StrToTypeParser:
         value_type: TypeAnnotation,
     ) -> ParsedValue:
         mapping_instance = base_t()
-        items = self._load_mapping_alias_items(value, t)
+        items = load_mapping_value(value, t, from_file=self.from_file)
         for key, item_value in items.items():
             parsed_key = self.parse(key, key_type)
             if parsed_key in mapping_instance:
@@ -251,27 +249,6 @@ class StrToTypeParser:
 
         return mapping_instance
 
-    def _load_mapping_alias_items(
-        self,
-        value: ParseInput,
-        t: type[T],
-    ) -> Mapping[ParseInput, ParseInput]:
-        if isinstance(value, Mapping):
-            return value
-
-        if isinstance(value, str):
-            try:
-                loaded = json.loads(value)
-            except ValueError as e:
-                raise ValueError(
-                    fmt_parser_err(value, t, "expected JSON string for mapping")
-                ) from e
-
-            if isinstance(loaded, Mapping):
-                return loaded
-
-        raise TypeError(fmt_parser_err(value, t, "expected mapping or JSON string"))
-
     def _parse_iterable_alias(
         self,
         value: ParseInput,
@@ -279,7 +256,7 @@ class StrToTypeParser:
         base_t: TypeAnnotation,
         sub_t: tuple[TypeAnnotation, ...],
     ) -> ParsedValue:
-        parts = self._load_iterable_alias_parts(value, t)
+        parts = load_iterable_items(value, t, from_file=self.from_file)
 
         if base_t is tuple:
             return self._parse_tuple_alias(parts, value, t, sub_t)
@@ -287,38 +264,6 @@ class StrToTypeParser:
         item_t = sub_t[0]  # iterables with single parameter, e.g., list[T], set[T]
 
         return base_t([self.parse(item, item_t) for item in parts])
-
-    def _load_iterable_alias_parts(self, value: ParseInput, t: type[T]) -> list[ParseInput]:
-        if isinstance(value, Mapping):
-            raise TypeError(fmt_parser_err(value, t, "expected iterable or string"))
-
-        if isinstance(value, str):
-            text = value.strip()
-            if text.startswith("["):
-                try:
-                    loaded = json.loads(text)
-                except ValueError as e:
-                    raise ValueError(
-                        fmt_parser_err(value, t, "expected JSON array or iterable string")
-                    ) from e
-
-                return loaded if isinstance(loaded, list) else list(loaded)
-
-            if self.from_file and text.startswith("@"):
-                loaded = load_data_from_file(text[1:])
-                if isinstance(loaded, list):
-                    return loaded
-                if isinstance(loaded, Iterable):
-                    return list(loaded)
-
-                raise TypeError(fmt_parser_err(value, t, "expected iterable in file"))
-
-            return [item.strip() for item in value.split(ITER_SEP)] if value != "" else []
-
-        if isinstance(value, Iterable):
-            return list(value)
-
-        raise TypeError(fmt_parser_err(value, t, "expected iterable or string"))
 
     def _parse_tuple_alias(
         self,
@@ -640,7 +585,6 @@ def get_parser(from_file: bool = True, *, allow_class_init: bool = False) -> Str
     from collections import Counter, OrderedDict, deque
 
     from strto.parsers import (
-        ArrayParser,
         BoolParser,
         BytesParser,
         Cast,

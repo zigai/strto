@@ -146,31 +146,139 @@ def load_data_from_file(path: str) -> ParseInput:
     return json_load(path)
 
 
-def load_mapping_value(value: ParseInput, *, from_file: bool = False) -> Mapping[str, ParseInput]:
+def _decode_text(value: bytes | bytearray, target: TypeAnnotation) -> str:
+    try:
+        return bytes(value).decode()
+    except UnicodeDecodeError as e:
+        raise ValueError(fmt_parser_err(value, target, "expected UTF-8 text")) from e
+
+
+def _existing_file_path(text: str, value: ParseInput, target: TypeAnnotation) -> str:
+    path = text[len(FROM_FILE_PREFIX) :]
+    if not Path(path).is_file():
+        raise FileNotFoundError(fmt_parser_err(value, target, "file not found"))
+
+    return path
+
+
+def _load_json_array(text: str) -> list[ParseInput] | None:
+    if not text.startswith("["):
+        return None
+
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        return None
+
+    return loaded if isinstance(loaded, list) else None
+
+
+def _split_items(text: str, sep: str) -> list[ParseInput]:
+    if not text:
+        return []
+
+    return [item.strip() for item in text.split(sep)]
+
+
+def _read_iterable_file(
+    path: str,
+    value: ParseInput,
+    target: TypeAnnotation,
+    sep: str,
+) -> list[ParseInput]:
+    if path.endswith((".json", ".yaml", ".yml")):
+        data = load_data_from_file(path)
+        if not isinstance(data, list):
+            raise TypeError(fmt_parser_err(value, target, "expected list in file"))
+
+        return data
+
+    text = Path(path).read_text(encoding="utf-8").strip()
+    loaded = _load_json_array(text)
+    if loaded is not None:
+        return loaded
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1:
+        return _split_items(lines[0], sep)
+
+    return lines
+
+
+def load_iterable_items(
+    value: ParseInput,
+    target: TypeAnnotation = "iterable",
+    *,
+    sep: str = ITER_SEP,
+    from_file: bool = False,
+) -> list[ParseInput]:
+    """
+    Load the items of an iterable value.
+
+    Text is decoded as a JSON array when it is one, otherwise split on `sep`. With `from_file`,
+    `@path` reads a JSON or YAML list, or a text file with one item per line. `bytes` are decoded
+    as UTF-8 text, and other non-mapping iterables are taken item by item.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        value = _decode_text(value, target)
+
+    if isinstance(value, str):
+        text = value.strip()
+        if from_file and text.startswith(FROM_FILE_PREFIX):
+            path = _existing_file_path(text, value, target)
+            return _read_iterable_file(path, value, target, sep)
+
+        loaded = _load_json_array(text)
+        if loaded is not None:
+            return loaded
+
+        return _split_items(text, sep)
+
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise TypeError(fmt_parser_err(value, target, "expected string or iterable"))
+
+    return list(value)
+
+
+def load_mapping_value(
+    value: ParseInput,
+    target: TypeAnnotation = "mapping",
+    *,
+    from_file: bool = False,
+) -> Mapping[ParseInput, ParseInput]:
+    """
+    Load a mapping value.
+
+    Text is decoded as a JSON object, or parsed as `key=value` pairs when it is not JSON. With
+    `from_file`, `@path` reads a JSON or YAML mapping.
+    """
     if isinstance(value, Mapping):
         return value
+
+    if isinstance(value, (bytes, bytearray)):
+        value = _decode_text(value, target)
+
     if not isinstance(value, str):
-        raise TypeError(fmt_parser_err(value, "mapping", "expected string or mapping"))
+        raise TypeError(fmt_parser_err(value, target, "expected string or mapping"))
 
     text = value.strip()
     if from_file and text.startswith(FROM_FILE_PREFIX):
-        filepath = text[len(FROM_FILE_PREFIX) :]
-        if Path(filepath).is_file():
-            data = load_data_from_file(filepath)
-            if isinstance(data, Mapping):
-                return data
+        data = load_data_from_file(_existing_file_path(text, value, target))
+        if not isinstance(data, Mapping):
+            raise TypeError(fmt_parser_err(value, target, "expected mapping in file"))
 
-            raise TypeError(fmt_parser_err(value, "mapping", "expected mapping in file"))
-
-        raise FileNotFoundError(fmt_parser_err(value, "mapping", "file not found"))
+        return data
 
     try:
         parsed = json.loads(text)
-    except ValueError:
+    except ValueError as e:
+        if text.startswith("{"):
+            raise ValueError(fmt_parser_err(value, target, "invalid JSON object")) from e
+
         return parse_kv_mapping(text)
 
     if not isinstance(parsed, Mapping):
-        raise TypeError(fmt_parser_err(value, "mapping", "expected JSON object"))
+        raise TypeError(fmt_parser_err(value, target, "expected JSON object"))
 
     return parsed
 
@@ -303,39 +411,17 @@ class IterableParser(ParserBase[IterableType]):
         self.sep = sep
         self.from_file = from_file
 
-    def parse(self, value: str | Iterable[str]) -> IterableType:
-        parts: Iterable[ParseInput]
-        if isinstance(value, str):
-            if self.from_file and value.startswith(FROM_FILE_PREFIX):
-                filepath = value[len(FROM_FILE_PREFIX) :]
-                if Path(filepath).is_file():
-                    parts = self.read_from_file(filepath)
-                else:
-                    raise FileNotFoundError(
-                        fmt_parser_err(value, self.t or "iterable", "file not found")
-                    )
-            else:
-                parts = [i.strip() for i in value.split(self.sep)]
-        elif isinstance(value, Iterable):
-            parts = [i.split(self.sep) for i in value]
-        else:
-            raise TypeError(
-                fmt_parser_err(value, self.t or "iterable", "expected string or Iterable")
-            )
-
+    def parse(self, value: ParseInput) -> IterableType:
+        parts = load_iterable_items(
+            value,
+            self.t or "iterable",
+            sep=self.sep,
+            from_file=self.from_file,
+        )
         if self.t is not None:
             return self.t(parts)  # type: ignore[return-value]
 
         return parts  # type: ignore[return-value]
-
-    def read_from_file(self, value: str) -> Iterable[str]:
-        from stdl.fs import File
-
-        data = File(value).should_exist().splitlines()
-        if len(data) == 1 and self.sep in data[0]:
-            data = data[0].split(self.sep)
-
-        return [i.strip() for i in data]
 
 
 class MappingParser(IterableParser[MappingType]):  # type: ignore[type-arg]
@@ -377,27 +463,8 @@ class MappingParser(IterableParser[MappingType]):  # type: ignore[type-arg]
 
         self.mode = mode
 
-    def parse(self, value: str) -> MappingType:  # type: ignore[override]
-        if not isinstance(value, str):
-            raise TypeError(
-                fmt_parser_err(value, self.t or "mapping", "expected JSON string or @file path")
-            )
-
-        if self.from_file and value.startswith(FROM_FILE_PREFIX):
-            filepath = value[len(FROM_FILE_PREFIX) :]
-            if not Path(filepath).is_file():
-                raise FileNotFoundError(
-                    fmt_parser_err(value, self.t or "mapping", "file not found")
-                )
-
-            mapping = self.read_from_file(filepath)
-        else:
-            parsed = json.loads(value)
-            if not isinstance(parsed, Mapping):
-                raise TypeError(fmt_parser_err(value, self.t or "mapping", "expected JSON object"))
-
-            mapping = parsed
-
+    def parse(self, value: ParseInput) -> MappingType:
+        mapping = load_mapping_value(value, self.t or "mapping", from_file=self.from_file)
         if self.t is not None:
             if self.mode == "cast":
                 return self.t(mapping)  # type: ignore[return-value]
@@ -407,13 +474,6 @@ class MappingParser(IterableParser[MappingType]):  # type: ignore[type-arg]
             raise ValueError(f"Invalid mode: {self.mode}")
 
         return mapping  # type: ignore[return-value]
-
-    def read_from_file(self, value: str) -> Mapping[str, ParseInput]:
-        data = load_data_from_file(value)
-        if isinstance(data, Mapping):
-            return data
-
-        raise TypeError(fmt_parser_err(value, self.t or "mapping", "expected mapping in file"))
 
 
 class DatetimeParser(ParserBase[datetime.datetime]):
@@ -948,5 +1008,6 @@ __all__ = [
     "TimeParser",
     "TimedeltaParser",
     "load_data_from_file",
+    "load_iterable_items",
     "load_mapping_value",
 ]

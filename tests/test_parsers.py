@@ -3,6 +3,7 @@ import ast
 import datetime
 import json
 import shlex
+from collections import OrderedDict
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -68,9 +69,10 @@ def test_iterable_parser_missing_file(tmp_path) -> None:
         parser(f"@{tmp_path / 'missing.txt'}")
 
 
-def test_iterable_parser_from_iterable() -> None:
+def test_iterable_parser_from_iterable_keeps_items() -> None:
     parser = parsers.IterableParser(tuple)
-    assert parser(["a,b", "c,d"]) == (["a", "b"], ["c", "d"])
+    assert parser(["a,b", "c,d"]) == ("a,b", "c,d")
+    assert parser([1, 2]) == (1, 2)
 
 
 def test_iterable_parser_invalid_type() -> None:
@@ -119,10 +121,17 @@ def test_mapping_parser_invalid_mode() -> None:
         parser(json.dumps({"a": 1}))
 
 
+def test_mapping_parser_converts_mapping() -> None:
+    parser = parsers.MappingParser(OrderedDict)
+    result = parser({"a": 1})
+    assert result == OrderedDict(a=1)
+    assert type(result) is OrderedDict
+
+
 def test_mapping_parser_invalid_type() -> None:
     parser = parsers.MappingParser(dict)
     with pytest.raises(TypeError):
-        parser({"a": 1})  # type: ignore[arg-type]
+        parser(42)
 
 
 def test_mapping_parser_missing_file(tmp_path) -> None:
@@ -443,6 +452,46 @@ def test_array_parser_get_type_code_none() -> None:
 
 def test_array_parser_get_type_code_unknown() -> None:
     assert parsers.ArrayParser.get_type_code(str) is None
+
+
+def test_iterable_parser_file_formats(tmp_path) -> None:
+    parser = parsers.IterableParser(list, from_file=True)
+    json_file = tmp_path / "ids.json"
+    json_file.write_text("[1, 2, 3]")
+    blank_lines = tmp_path / "items.txt"
+    blank_lines.write_text("a\n\nb\n\n")
+    object_file = tmp_path / "object.json"
+    object_file.write_text('{"a": 1}')
+
+    assert parser(f"@{json_file}") == [1, 2, 3]
+    assert parser(f"@{blank_lines}") == ["a", "b"]
+
+    with pytest.raises(TypeError, match="expected list in file"):
+        parser(f"@{object_file}")
+
+
+def test_iterable_parser_text_edges() -> None:
+    parser = parsers.IterableParser(list)
+    assert parser("") == []
+    assert parser(" ") == []
+    assert parser("[1, 2]") == [1, 2]
+    assert parser("[WIP] fix,docs") == ["[WIP] fix", "docs"]
+    assert parser(b"a,b") == ["a", "b"]
+
+
+def test_mapping_parser_rejects_invalid_text_with_parse_error() -> None:
+    parser = parsers.MappingParser(dict)
+    assert parser("a=1 b=2") == {"a": "1", "b": "2"}
+
+    with pytest.raises(ValueError, match="invalid JSON object"):
+        parser('{"a":')
+
+
+def test_mapping_parser_yaml_dates_and_int_keys(tmp_path) -> None:
+    yaml_file = tmp_path / "data.yaml"
+    yaml_file.write_text("date: 2024-01-02\n1: one\n")
+    parser = parsers.MappingParser(dict, from_file=True)
+    assert parser(f"@{yaml_file}") == {"date": datetime.date(2024, 1, 2), 1: "one"}
 
 
 def test_parse_kv_mapping_keeps_unquoted_json_text() -> None:
