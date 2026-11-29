@@ -474,6 +474,17 @@ class TestLiteral:
         with pytest.raises(ValueError, match="valid choices"):
             parser.parse("4", MyLiteral)
 
+    def test_bool_literal_rejects_other_text(self, parser: StrToTypeParser):
+        from typing import Literal
+
+        with pytest.raises(ValueError, match="valid choices"):
+            parser.parse("banana", Literal[False])
+
+    def test_bytes_literal_from_text(self, parser: StrToTypeParser):
+        from typing import Literal
+
+        assert parser.parse("x", Literal[b"x"]) == b"x"
+
 
 class TestBool:
     def test_bool_synonyms_default(self, parser: StrToTypeParser):

@@ -7,7 +7,7 @@ import shlex
 import sys
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -1058,7 +1058,24 @@ class BoolParser(ParserBase[bool]):
         raise TypeError(fmt_parser_err(value, bool, "expected bool, int, or str"))
 
 
+_LITERAL_TEXT_CONVERTERS: dict[type, Callable[[str], ParseInput]] = {
+    bool: lambda text: {"true": True, "false": False}.get(text.lower()),
+    int: int,
+    bytes: str.encode,
+}
+
+
 class LiteralParser(ParserBase[ParseResultType]):
+    """
+    Parse one of the choices of a `Literal` type.
+
+    A value matches a choice only when it has the choice's type and value, either as given or
+    after converting text: `"true"`/`"false"` for bools, integer text for ints and UTF-8 text for
+    bytes. A choice matched as given wins over one matched after conversion.
+    """
+
+    CHOICE_TYPES: ClassVar[tuple[type, ...]] = (int, str, bytes, bool, type(None))
+
     def __init__(
         self,
         choices: tuple[ParseResultType, ...],
@@ -1075,26 +1092,25 @@ class LiteralParser(ParserBase[ParseResultType]):
         if not choices:
             raise ValueError(fmt_parser_err(value, target, "no valid Literal choices"))
 
-        if value in choices:
-            return value
+        for choice in choices:
+            if type(value) is type(choice) and value == choice:
+                return choice
 
-        present_types = {type(j) for j in choices}
-        for t in (int, str, bytes, bool):
-            if t not in present_types:
-                continue
-
-            try:
-                if t is bool:
-                    parsed = value.lower() == "true" if isinstance(value, str) else bool(value)
-                else:
-                    parsed = t(value)
-
-                if parsed in choices:
-                    return parsed  # type: ignore[return-value]
-            except (TypeError, ValueError):
-                continue
+        for choice in choices:
+            if self._matches_converted(value, choice):
+                return choice
 
         raise ValueError(fmt_parser_err(value, target, f"valid choices: {choices}"))
+
+    def _matches_converted(self, value: ParseInput, choice: ParseResultType) -> bool:
+        convert = _LITERAL_TEXT_CONVERTERS.get(type(choice))
+        if convert is None or not isinstance(value, str):
+            return False
+
+        try:
+            return convert(value) == choice
+        except ValueError:
+            return False
 
 
 __all__ = [

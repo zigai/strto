@@ -509,6 +509,12 @@ def test_parse_kv_mapping_keeps_spaced_json_text() -> None:
     }
 
 
+def test_literal_parser_prefers_exact_type_choice() -> None:
+    assert type(parsers.LiteralParser((1, "1"))("1")) is str
+    assert parsers.LiteralParser((1, "1"))(1) == 1
+    assert parsers.LiteralParser((True, "true"))("true") == "true"
+
+
 def test_parse_kv_mapping_quoted_braces_stay_text() -> None:
     assert parsers.parse_kv_mapping("pattern='{name}.txt'") == {"pattern": "{name}.txt"}
 
@@ -523,6 +529,21 @@ def test_parse_kv_mapping_rejects_scalar_and_nested_key_conflict(value: str) -> 
 def test_parse_kv_mapping_rejects_empty_key_segments(value: str) -> None:
     with pytest.raises(ValueError, match="non-empty key segments"):
         parsers.parse_kv_mapping(value)
+
+
+def test_literal_parser_requires_matching_type() -> None:
+    with pytest.raises(ValueError, match="valid choices"):
+        parsers.LiteralParser((False,))("banana")
+
+    with pytest.raises(ValueError, match="valid choices"):
+        parsers.LiteralParser((True, 2))("1")
+
+    bool_value = True
+    with pytest.raises(ValueError, match="valid choices"):
+        parsers.LiteralParser((1,))(bool_value)
+
+    assert parsers.LiteralParser((True, False))("false") is False
+    assert parsers.LiteralParser((b"x",))("x") == b"x"
 
 
 def test_array_parser_from_list_and_empty_text() -> None:
