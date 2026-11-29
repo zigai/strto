@@ -37,12 +37,14 @@ from strto.utils import (
     ParseInput,
     TypeAnnotation,
     fmt_parser_err,
+    unpacked_tuple_args,
     unwrap_type,
     unwrap_type_once,
 )
 
 T = TypeVar("T")
 _PARSE_MISSING = object()
+_NO_REPEATED_ITEM = object()
 _NONE_TYPE = type(None)
 _BUILTIN_COLLECTION_TYPES = (list, dict, set, tuple, frozenset)
 _PASSTHROUGH_TYPES = (Any, object)
@@ -58,6 +60,42 @@ class PydanticV2Model(Protocol):
 
     @classmethod
     def model_validate(cls, obj: Mapping[str, ParseInput]) -> ParsedValue: ...
+
+
+def _tuple_item_types(
+    sub_t: tuple[TypeAnnotation, ...],
+) -> tuple[tuple[TypeAnnotation, ...], TypeAnnotation, tuple[TypeAnnotation, ...]]:
+    """
+    Split tuple type arguments into leading item types, a repeated item type and trailing types.
+
+    Unpacked tuples such as `*tuple[int, ...]` are expanded. The repeated item type is
+    `_NO_REPEATED_ITEM` for a fixed-length tuple.
+    """
+    if len(sub_t) == 2 and sub_t[1] is Ellipsis:
+        return (), sub_t[0], ()
+
+    head: list[TypeAnnotation] = []
+    tail: list[TypeAnnotation] = []
+    current, repeated = head, _NO_REPEATED_ITEM
+    for arg in sub_t:
+        nested = unpacked_tuple_args(arg)
+        if nested is None:
+            if arg is Ellipsis:
+                raise TypeError("'...' is only valid as tuple[T, ...]")
+
+            current.append(arg)
+            continue
+
+        nested_head, nested_repeated, nested_tail = _tuple_item_types(nested)
+        current.extend(nested_head)
+        if nested_repeated is not _NO_REPEATED_ITEM:
+            if repeated is not _NO_REPEATED_ITEM:
+                raise TypeError("a tuple type can unpack only one unbounded tuple")
+
+            repeated, current = nested_repeated, tail
+            current.extend(nested_tail)
+
+    return tuple(head), repeated, tuple(tail)
 
 
 def _format_type_for_repr(t: TypeAnnotation) -> str:
@@ -228,24 +266,24 @@ class StrToTypeParser:
         check: Callable[[TypeAnnotation], bool],
     ) -> bool:
         if base_t is tuple:  # tuple[T] or tuple[T, ...] or fixed-length tuple[T1, T2, ...]
-            return self._is_tuple_alias_supported(sub_t)
+            return self._is_tuple_alias_supported(sub_t, check)
         if not sub_t:
             return False
 
         return check(sub_t[0])
 
-    def _is_tuple_alias_supported(self, sub_t: tuple[TypeAnnotation, ...]) -> bool:
-        if not sub_t:
+    def _is_tuple_alias_supported(
+        self,
+        sub_t: tuple[TypeAnnotation, ...],
+        check: Callable[[TypeAnnotation], bool],
+    ) -> bool:
+        try:
+            head, repeated, tail = _tuple_item_types(sub_t)
+        except TypeError:
             return False
-        if len(sub_t) == 1:
-            return self.is_supported(sub_t[0])
-        if len(sub_t) == 2 and sub_t[1] is Ellipsis:
-            return self.is_supported(sub_t[0])
 
-        return all(self.is_supported(item_t) for item_t in sub_t)
-
-    def _is_union_supported(self, t: TypeAnnotation) -> bool:
-        return any(self.is_supported(arg) for arg in type_args(t))
+        item_types = (*head, *tail) if repeated is _NO_REPEATED_ITEM else (*head, repeated, *tail)
+        return bool(item_types) and all(check(item_t) for item_t in item_types)
 
     @overload
     def parse(self, value: ParseInput, t: type[T]) -> T: ...
@@ -396,19 +434,30 @@ class StrToTypeParser:
         t: type[T],
         sub_t: tuple[TypeAnnotation, ...],
     ) -> tuple[ParsedValue, ...]:
-        if len(sub_t) == 1:  # tuple[T]
+        if len(sub_t) == 1 and unpacked_tuple_args(sub_t[0]) is None:  # tuple[T]
             item_t = sub_t[0]
             return tuple(self.parse(item, item_t) for item in parts)
 
-        if len(sub_t) == 2 and sub_t[1] is Ellipsis:  # tuple[T, ...]
-            item_t = sub_t[0]
-            return tuple(self.parse(item, item_t) for item in parts)
+        try:
+            head, repeated, tail = _tuple_item_types(sub_t)
+        except TypeError as e:
+            raise TypeError(fmt_parser_err(value, t, str(e))) from e
 
-        expected_len = len(sub_t)  # fixed-length tuple
-        if len(parts) != expected_len:
-            raise ValueError(fmt_parser_err(value, t, f"expected {expected_len} items"))
+        if repeated is _NO_REPEATED_ITEM:  # fixed-length tuple
+            if len(parts) != len(head):
+                raise ValueError(fmt_parser_err(value, t, f"expected {len(head)} items"))
 
-        return tuple(self.parse(item, item_t) for item, item_t in zip(parts, sub_t, strict=False))
+            item_types = head
+        else:
+            fixed = len(head) + len(tail)
+            if len(parts) < fixed:
+                raise ValueError(fmt_parser_err(value, t, f"expected at least {fixed} items"))
+
+            item_types = (*head, *[repeated] * (len(parts) - fixed), *tail)
+
+        return tuple(
+            self.parse(item, item_t) for item, item_t in zip(parts, item_types, strict=True)
+        )
 
     def _parse_union(self, value: ParseInput, t: type[T]) -> ParsedValue:
         for member_t in type_args(t):

@@ -84,6 +84,16 @@ class TestTypeAlias:
         assert parser.parse("1,a", pair[int]) == (1, "a")
         assert parser.parse("1,2", pair[int, int]) == (1, 2)
 
+    def test_variadic_alias_with_unpacked_tuple_arguments(self, parser: StrToTypeParser) -> None:
+        type Row[*Ts] = tuple[*Ts]
+        assert parser.parse("1,2", Row[*tuple[int, ...]]) == (1, 2)
+        assert parser.parse("a,1,2,b", Row[str, *tuple[int, ...], str]) == ("a", 1, 2, "b")
+        assert parser.parse("1,a", Row[*tuple[int, str]]) == (1, "a")
+        assert parser.parse("a,1,2", tuple[str, *tuple[int, ...]]) == ("a", 1, 2)
+
+        with pytest.raises(ValueError, match="at least 2 items"):
+            parser.parse("a", Row[str, *tuple[int, ...], str])
+
     @pytest.mark.skipif(sys.version_info < (3, 13), reason="type parameter defaults need 3.13")
     def test_generic_type_alias_with_dependent_defaults(self, parser: StrToTypeParser) -> None:
         T = typing.TypeVar("T")
@@ -93,3 +103,18 @@ class TestTypeAlias:
         lists = typing.TypeAliasType("Lists", dict[str, V], type_params=(T, V))
         assert parser.parse("1,2", pair[int]) == (1, 2)
         assert parser.parse('{"a": "1,2"}', lists[int]) == {"a": [1, 2]}
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="type parameter defaults need 3.13")
+    def test_variadic_generic_type_alias_with_default(self, parser: StrToTypeParser) -> None:
+        T = typing.TypeVar("T")
+        Ts = typing.TypeVarTuple(  # pyrefly: ignore[unexpected-keyword]
+            "Ts", default=typing.Unpack[tuple[int, T]]
+        )
+        Rest = typing.TypeVarTuple(  # pyrefly: ignore[unexpected-keyword]
+            "Rest", default=typing.Unpack[tuple[int, ...]]
+        )
+        row = typing.TypeAliasType("Row", tuple[T, *Ts], type_params=(T, Ts))
+        tail = typing.TypeAliasType("Tail", tuple[T, *Rest], type_params=(T, Rest))
+        assert parser.parse("a,1,b", row[str]) == ("a", 1, "b")
+        assert parser.parse("a,b", row[str, str]) == ("a", "b")
+        assert parser.parse("a,1,2,3", tail[str]) == ("a", 1, 2, 3)
