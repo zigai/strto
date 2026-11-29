@@ -525,6 +525,49 @@ def test_parse_kv_mapping_rejects_empty_key_segments(value: str) -> None:
         parsers.parse_kv_mapping(value)
 
 
+def test_timedelta_parser_keeps_sign() -> None:
+    parser = parsers.TimedeltaParser()
+    assert parser("-5") == datetime.timedelta(seconds=-5)
+    assert parser("-00:00:05") == datetime.timedelta(seconds=-5)
+
+    with pytest.raises(ValueError, match="use formats like"):
+        parser("--5")
+
+
+def test_time_parser_keeps_utc_offset() -> None:
+    parsed = parsers.TimeParser()("10:00:00+02:00")
+    assert parsed.utcoffset() == datetime.timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("parser", "value"),
+    [
+        (parsers.TimeParser(), "2020-01-01"),
+        (parsers.DateParser(), "March"),
+        (parsers.DateParser(), "10:30"),
+        (parsers.DatetimeParser(), "10:30"),
+        (parsers.DateParser(), "March 2024 Monday"),
+        (parsers.DatetimeParser(), "March 2024 Monday"),
+    ],
+)
+def test_datetime_parsers_reject_partial_input(parser: parsers.ParserBase, value: str) -> None:
+    with pytest.raises(ValueError, match="could not parse"):
+        parser(value)
+
+
+@pytest.mark.parametrize(
+    ("parser", "value"),
+    [
+        (parsers.DatetimeParser(), datetime.datetime(2024, 1, 2, 3, 4, tzinfo=datetime.UTC)),
+        (parsers.DateParser(), datetime.date(2024, 1, 2)),
+        (parsers.TimeParser(), datetime.time(3, 4)),
+        (parsers.TimedeltaParser(), datetime.timedelta(seconds=5)),
+    ],
+)
+def test_datetime_parsers_return_instances_unchanged(parser: parsers.ParserBase, value) -> None:
+    assert parser(value) is value
+
+
 def test_exact_number_parser_uses_float_repr() -> None:
     assert parsers.ExactNumberParser(Decimal)(0.1) == Decimal("0.1")
     assert parsers.ExactNumberParser(Fraction)(0.1) == Fraction(1, 10)

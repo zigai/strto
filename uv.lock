@@ -828,6 +828,7 @@ version = "0.2.10"
 source = { editable = "." }
 dependencies = [
     { name = "objinspect" },
+    { name = "python-dateutil" },
     { name = "stdl" },
 ]
 
@@ -871,6 +872,7 @@ requires-dist = [
     { name = "pyrefly", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=9.0.3" },
+    { name = "python-dateutil", specifier = ">=2.9.0" },
     { name = "rattle-lint", marker = "extra == 'dev'", specifier = ">=3.4.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.16.10" },
     { name = "stdl", specifier = ">=0.8.1" },

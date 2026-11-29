@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import shlex
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
@@ -476,62 +477,123 @@ class MappingParser(IterableParser[MappingType]):  # type: ignore[type-arg]
         return mapping  # type: ignore[return-value]
 
 
-class DatetimeParser(ParserBase[datetime.datetime]):
-    def parse(self, value: str) -> datetime.datetime:
-        from stdl.dt import parse_datetime_str
+_DATE_FIELDS = ("year", "month", "day")
+_TIME_FIELDS = ("hour", "minute", "second", "microsecond")
+_DATE_HINT = "use common date formats like YYYY-MM-DD"
+_TIME_HINT = "use common time formats like HH:MM:SS"
+_TIMEDELTA_HINT = "use formats like HH:MM:SS or seconds"
+# Two defaults that differ in every field reveal which fields the input left out. Their days
+# are a week or more apart, so a weekday in the input cannot move both onto the same day. They
+# stay naive so that input without an offset parses to a naive value.
+_DATETIME_DEFAULTS = (
+    datetime.datetime(1904, 1, 1),  # noqa: DTZ001
+    datetime.datetime(1908, 2, 15, 1, 1, 1, 1),  # noqa: DTZ001
+)
 
-        try:
-            return parse_datetime_str(value)
-        except Exception as e:
-            raise ValueError(
-                fmt_parser_err(value, datetime.datetime, "use common date formats like YYYY-MM-DD")
-            ) from e
+
+def _parse_datetime_fields(
+    value: ParseInput,
+    target: type,
+    hint: str,
+) -> tuple[datetime.datetime, set[str]]:
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"datetime\.datetime\.utcfromtimestamp\(\) is deprecated.*",
+            category=DeprecationWarning,
+            module=r"dateutil\.tz\.tz",
+        )
+        from dateutil.parser import parse
+
+    if not isinstance(value, str):
+        raise TypeError(fmt_parser_err(value, target, hint))
+
+    try:
+        first, second = (parse(value, default=default) for default in _DATETIME_DEFAULTS)
+    except (ValueError, OverflowError) as e:
+        raise ValueError(fmt_parser_err(value, target, hint)) from e
+
+    supplied = {
+        field
+        for field in (*_DATE_FIELDS, *_TIME_FIELDS)
+        if getattr(first, field) == getattr(second, field)
+    }
+
+    return first, supplied
+
+
+def _require_date_fields(
+    supplied: set[str],
+    value: ParseInput,
+    target: type,
+) -> None:
+    missing = [field for field in _DATE_FIELDS if field not in supplied]
+    if missing:
+        raise ValueError(fmt_parser_err(value, target, f"missing {', '.join(missing)}"))
+
+
+class DatetimeParser(ParserBase[datetime.datetime]):
+    """Parse a date with an optional time. Missing time fields are zero."""
+
+    def parse(self, value: ParseInput) -> datetime.datetime:
+        if isinstance(value, datetime.datetime):
+            return value
+
+        parsed, supplied = _parse_datetime_fields(value, datetime.datetime, _DATE_HINT)
+        _require_date_fields(supplied, value, datetime.datetime)
+
+        return parsed
 
 
 class DateParser(ParserBase[datetime.date]):
-    def parse(self, value: str) -> datetime.date:
-        from stdl.dt import parse_datetime_str
+    """Parse a date that names its year, month and day."""
 
-        try:
-            return parse_datetime_str(value).date()
-        except Exception as e:
-            raise ValueError(
-                fmt_parser_err(value, datetime.date, "use common date formats like YYYY-MM-DD")
-            ) from e
+    def parse(self, value: ParseInput) -> datetime.date:
+        if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+            return value
+
+        parsed, supplied = _parse_datetime_fields(value, datetime.date, _DATE_HINT)
+        _require_date_fields(supplied, value, datetime.date)
+
+        return parsed.date()
 
 
 class TimeParser(ParserBase[datetime.time]):
-    def parse(self, value: str) -> datetime.time:
-        from stdl.dt import parse_datetime_str
+    """Parse a time of day, keeping its UTC offset. Input that names a date is rejected."""
 
-        try:
-            return parse_datetime_str(value).time()
-        except Exception as e:
-            raise ValueError(
-                fmt_parser_err(value, datetime.time, "use common time formats like HH:MM:SS")
-            ) from e
+    def parse(self, value: ParseInput) -> datetime.time:
+        if isinstance(value, datetime.time):
+            return value
+
+        parsed, supplied = _parse_datetime_fields(value, datetime.time, _TIME_HINT)
+        if "hour" not in supplied or not supplied.isdisjoint(_DATE_FIELDS):
+            raise ValueError(fmt_parser_err(value, datetime.time, _TIME_HINT))
+
+        return parsed.timetz()
 
 
 class TimedeltaParser(ParserBase[datetime.timedelta]):
-    def parse(self, value: str | int | float) -> datetime.timedelta:
+    def parse(self, value: ParseInput) -> datetime.timedelta:
+        if isinstance(value, datetime.timedelta):
+            return value
         if isinstance(value, (int, float)):
             return datetime.timedelta(seconds=value)
+        if not isinstance(value, str):
+            raise TypeError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT))
 
         from stdl.dt import hms_to_seconds
 
+        negative = value.startswith("-")
+        text = value.removeprefix("-")
         try:
-            seconds = hms_to_seconds(value)
-        except Exception as e:
-            raise ValueError(
-                fmt_parser_err(value, datetime.timedelta, "use formats like HH:MM:SS or seconds")
-            ) from e
+            seconds = None if text.startswith(("-", "+")) else hms_to_seconds(text)
+        except (ValueError, TypeError) as e:
+            raise ValueError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT)) from e
 
         if seconds is None:
-            raise ValueError(
-                fmt_parser_err(value, datetime.timedelta, "use formats like HH:MM:SS or seconds")
-            )
+            raise ValueError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT))
 
-        return datetime.timedelta(seconds=seconds)
+        return datetime.timedelta(seconds=-seconds if negative else seconds)
 
 
 class ArrayParser(ParserBase[array.array]):  # type: ignore[type-arg]

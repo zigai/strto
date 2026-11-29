@@ -394,6 +394,24 @@ class TestDatetime:
         assert parser.parse("July 19th 2022", datetime.datetime) == date
 
 
+class TestTime:
+    def test_keeps_utc_offset(self, parser: StrToTypeParser):
+        parsed = parser.parse("10:00:00+02:00", datetime.time)
+        assert parsed.utcoffset() == datetime.timedelta(hours=2)
+
+    def test_rejects_date_only_input(self, parser: StrToTypeParser):
+        with pytest.raises(ValueError, match="could not parse"):
+            parser.parse("2020-01-01", datetime.time)
+
+    def test_date_or_time_union_picks_time_for_time_only_input(self, parser: StrToTypeParser):
+        assert parser.parse("10:30", datetime.date | datetime.time) == datetime.time(10, 30)
+
+
+class TestTimedelta:
+    def test_negative_seconds(self, parser: StrToTypeParser):
+        assert parser.parse("-5", datetime.timedelta) == datetime.timedelta(seconds=-5)
+
+
 class TestDate:
     def test_date(self, parser: StrToTypeParser):
         date = datetime.date(year=2022, day=19, month=7)
@@ -401,6 +419,10 @@ class TestDate:
         assert parser.parse("2022/07/19", datetime.date) == date
         assert parser.parse("19-7-2022", datetime.date) == date
         assert parser.parse("July 19th 2022", datetime.date) == date
+
+    def test_rejects_input_without_year_or_day(self, parser: StrToTypeParser):
+        with pytest.raises(ValueError, match="could not parse"):
+            parser.parse("March", datetime.date)
 
 
 class TestEnum:
