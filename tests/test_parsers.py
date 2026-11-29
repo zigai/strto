@@ -445,6 +445,37 @@ def test_array_parser_get_type_code_unknown() -> None:
     assert parsers.ArrayParser.get_type_code(str) is None
 
 
+def test_parse_kv_mapping_keeps_unquoted_json_text() -> None:
+    assert parsers.parse_kv_mapping('tags=["a","b"] meta={"k":1}') == {
+        "tags": '["a","b"]',
+        "meta": '{"k":1}',
+    }
+
+
+def test_parse_kv_mapping_keeps_spaced_json_text() -> None:
+    assert parsers.parse_kv_mapping('tags=["a", "b"] meta={"k": [1, 2]} name=x') == {
+        "tags": '["a", "b"]',
+        "meta": '{"k": [1, 2]}',
+        "name": "x",
+    }
+
+
+def test_parse_kv_mapping_quoted_braces_stay_text() -> None:
+    assert parsers.parse_kv_mapping("pattern='{name}.txt'") == {"pattern": "{name}.txt"}
+
+
+@pytest.mark.parametrize("value", ["a=1 a.b=2", "a.b=2 a=1", "a.b=1 a.b.c=2"])
+def test_parse_kv_mapping_rejects_scalar_and_nested_key_conflict(value: str) -> None:
+    with pytest.raises(ValueError, match="already has"):
+        parsers.parse_kv_mapping(value)
+
+
+@pytest.mark.parametrize("value", ["a.=1", ".a=1", "a..b=1"])
+def test_parse_kv_mapping_rejects_empty_key_segments(value: str) -> None:
+    with pytest.raises(ValueError, match="non-empty key segments"):
+        parsers.parse_kv_mapping(value)
+
+
 def test_exact_number_parser_uses_float_repr() -> None:
     assert parsers.ExactNumberParser(Decimal)(0.1) == Decimal("0.1")
     assert parsers.ExactNumberParser(Fraction)(0.1) == Fraction(1, 10)

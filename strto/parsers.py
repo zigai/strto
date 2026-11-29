@@ -18,126 +18,132 @@ ParseResultType_co = TypeVar("ParseResultType_co", covariant=True)
 IterableType = TypeVar("IterableType", bound="Iterable")
 MappingType = TypeVar("MappingType", bound="Mapping")
 NumericType = TypeVar("NumericType", int, float)
-JsonScalar: TypeAlias = str | int | float | bool | None
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonMapping: TypeAlias = dict[str, JsonValue]
 BytesType = TypeVar("BytesType", bytes, bytearray)
 ExactNumberType = TypeVar("ExactNumberType", Decimal, Fraction)
+KVMapping: TypeAlias = dict[str, "str | KVMapping"]
 
 ITER_SEP = ","
 SLICE_SEP = ":"
 FROM_FILE_PREFIX = "@"
+_KV_WHITESPACE = " \t\r\n"
+_BRACKET_DEPTH = {"[": 1, "{": 1, "]": -1, "}": -1}
 
 
-def _ensure_json_value(value: ParseInput) -> JsonValue:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, list):
-        return [_ensure_json_value(item) for item in value]
-    if isinstance(value, dict):
-        mapping: JsonMapping = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(fmt_parser_err(key, "mapping", "expected string key"))
-
-            mapping[key] = _ensure_json_value(item)
-
-        return mapping
-
-    raise TypeError(fmt_parser_err(value, "JSON", "expected JSON-compatible value"))
+def _starts_kv_json_value(buf: list[str], ch: str) -> bool:
+    return ch in "[{" and bool(buf) and buf[-1] == "=" and buf.index("=") == len(buf) - 1
 
 
-def _split_kv_chunks(value: str) -> list[str]:
-    chunks: list[str] = []
+def _split_unquoted(text: str, separators: str, *, group_json_values: bool = False) -> list[str]:
+    """
+    Split `text` on separator characters that are outside shell quotes and not escaped.
+
+    With `group_json_values`, a `key=` value that starts with `[` or `{` is not split until its
+    brackets are closed, so JSON text may contain whitespace.
+    """
+    parts: list[str] = []
     buf: list[str] = []
-    in_single = False
-    in_double = False
+    quote: str | None = None
     escape = False
-    for ch in value:
+    depth = 0
+    for ch in text:
         if escape:
-            buf.append(ch)
             escape = False
-            continue
-
-        if ch == "\\" and not in_single:
-            buf.append(ch)
+        elif ch == "\\" and quote != "'":
             escape = True
-            continue
-
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            continue
-
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            continue
-
-        if ch == ";" and not in_single and not in_double:
-            chunk = "".join(buf).strip()
-            if chunk:
-                chunks.append(chunk)
-
+        elif quote is not None:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif depth or (group_json_values and _starts_kv_json_value(buf, ch)):
+            depth += _BRACKET_DEPTH.get(ch, 0)
+        elif ch in separators:
+            parts.append("".join(buf))
             buf = []
-
             continue
 
         buf.append(ch)
 
-    chunk = "".join(buf).strip()
-    if chunk:
-        chunks.append(chunk)
+    parts.append("".join(buf))
 
-    return chunks
+    return parts
 
 
-def _set_nested_value(target: JsonMapping, key: str, value: JsonValue) -> None:
+def _split_kv_chunks(value: str) -> list[str]:
+    return [chunk.strip() for chunk in _split_unquoted(value, ";") if chunk.strip()]
+
+
+def _split_kv_tokens(chunk: str) -> list[str]:
+    """Split on unquoted whitespace like `shlex.split`, but keep each token's quoting intact."""
+    tokens = _split_unquoted(chunk, _KV_WHITESPACE, group_json_values=True)
+    return [token for token in tokens if token]
+
+
+def _set_nested_value(target: KVMapping, key: str, value: str, token: str) -> None:
     parts = key.split(".")
-    current: JsonMapping = target
-    for part in parts[:-1]:
-        existing = current.get(part)
+    if not all(parts):
+        raise ValueError(fmt_parser_err(token, "mapping", "expected non-empty key segments"))
+
+    current = target
+    for depth, part in enumerate(parts[:-1], start=1):
+        existing = current.setdefault(part, {})
         if not isinstance(existing, dict):
-            existing = {}
-            current[part] = existing
+            path = ".".join(parts[:depth])
+            raise ValueError(  # noqa: TRY004
+                fmt_parser_err(token, "mapping", f"key {path!r} already has a value")
+            )
+
         current = existing
+
+    if isinstance(current.get(parts[-1]), dict):
+        raise ValueError(  # noqa: TRY004
+            fmt_parser_err(token, "mapping", f"key {key!r} already has nested keys")
+        )
 
     current[parts[-1]] = value
 
 
-def parse_kv_mapping(value: str) -> JsonMapping:
-    mapping: JsonMapping = {}
+def parse_kv_mapping(value: str) -> KVMapping:
+    """
+    Parse `key=value` text into a nested mapping of strings.
+
+    Tokens follow shell quoting rules and can be separated by whitespace or `;`. Dotted keys
+    create nested mappings. An unquoted value that starts with `{` or `[` must be valid JSON
+    and is kept verbatim, so the target type decides how to decode it.
+    """
+    mapping: KVMapping = {}
     for chunk in _split_kv_chunks(value):
-        for token in shlex.split(chunk):
+        for raw_token in _split_kv_tokens(chunk):
+            token = "".join(shlex.split(raw_token))
             if "=" not in token:
                 raise ValueError(fmt_parser_err(token, "mapping", "expected key=value"))
 
-            key, raw = token.split("=", 1)
+            key, text = token.split("=", 1)
             if not key:
                 raise ValueError(fmt_parser_err(token, "mapping", "expected non-empty key"))
 
-            if raw.startswith(("{", "[")):
+            raw_key, _, raw_text = raw_token.partition("=")
+            if raw_key == key and raw_text.startswith(("{", "[")):
                 try:
-                    parsed = json.loads(raw)
+                    json.loads(raw_text)
                 except ValueError as e:
                     raise ValueError(
-                        fmt_parser_err(raw, "mapping", f"invalid JSON value for key {key!r}")
+                        fmt_parser_err(raw_text, "mapping", f"invalid JSON value for key {key!r}")
                     ) from e
-            else:
-                parsed = raw
 
-            _set_nested_value(mapping, key, parsed)
+                text = raw_text
+
+            _set_nested_value(mapping, key, text, token)
 
     return mapping
 
 
-def load_data_from_file(path: str) -> JsonValue:
+def load_data_from_file(path: str) -> ParseInput:
     from stdl.fs import json_load, yaml_load
 
     if path.endswith((".yaml", ".yml")):
-        return _ensure_json_value(yaml_load(path))
+        return yaml_load(path)
 
-    return _ensure_json_value(json_load(path))
+    return json_load(path)
 
 
 def load_mapping_value(value: ParseInput, *, from_file: bool = False) -> Mapping[str, ParseInput]:
