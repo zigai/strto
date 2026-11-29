@@ -557,6 +557,20 @@ def test_array_parser_c_wchar_parses_characters() -> None:
         parser("ab")
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(":5:2", range(0, 5, 2)), (":5:", range(5)), ("1:5:", range(1, 5))],
+)
+def test_range_parser_empty_parts_keep_positions(value: str, expected: range) -> None:
+    assert parsers.RangeParser()(value) == expected
+
+
+@pytest.mark.parametrize("value", ["1::2", "::2", ":", "1:5:0", "a:5"])
+def test_range_parser_rejects_invalid_parts(value: str) -> None:
+    with pytest.raises(ValueError, match="could not parse"):
+        parsers.RangeParser()(value)
+
+
 def test_timedelta_parser_keeps_sign() -> None:
     parser = parsers.TimedeltaParser()
     assert parser("-5") == datetime.timedelta(seconds=-5)

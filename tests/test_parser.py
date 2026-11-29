@@ -381,6 +381,11 @@ class TestRange:
         with pytest.raises(ValueError, match="1-3 parts"):
             parser.parse("0:5:2:4", range)
 
+        assert parser.parse(":5:2", range) == range(0, 5, 2)
+
+        with pytest.raises(ValueError, match="stop value is required"):
+            parser.parse("1::2", range)
+
 
 class TestDatetime:
     def test_datetime(self, parser: StrToTypeParser):

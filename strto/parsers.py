@@ -736,8 +736,8 @@ class RangeParser(ParserBase[range]):
         if not isinstance(value, str):
             raise TypeError(fmt_parser_err(value, range, "expected string or range"))
 
-        nums = self._get_nums(value)
-        if len(nums) not in (1, 2, 3):
+        parts = [part.strip() for part in value.split(self.sep)]
+        if len(parts) not in (1, 2, 3):
             raise ValueError(
                 fmt_parser_err(
                     value,
@@ -746,10 +746,30 @@ class RangeParser(ParserBase[range]):
                 )
             )
 
-        return range(*nums)
+        try:
+            nums = [int(part) if part else None for part in parts]
+        except ValueError as e:
+            raise ValueError(fmt_parser_err(value, range, "expected integers")) from e
 
-    def _get_nums(self, value: str) -> list[int]:
-        return [int(i) for i in value.split(self.sep) if i]
+        start, stop, step = self._get_bounds(nums)
+        if stop is None:
+            raise ValueError(fmt_parser_err(value, range, "a stop value is required"))
+        if step == 0:
+            raise ValueError(fmt_parser_err(value, range, "step must not be zero"))
+
+        return range(0 if start is None else start, stop, 1 if step is None else step)
+
+    def _get_bounds(self, nums: list[int | None]) -> tuple[int | None, int | None, int | None]:
+        if len(nums) == 1:
+            return None, nums[0], None
+        if len(nums) == 2:
+            start, stop = nums
+            # "5:" is read like "5", as a stop value.
+            return (None, start, None) if stop is None else (start, stop, None)
+
+        start, stop, step = nums
+
+        return start, stop, step
 
 
 class NumberParser(ParserBase[NumericType]):
