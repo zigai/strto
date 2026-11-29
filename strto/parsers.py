@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import shlex
+import sys
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
@@ -596,6 +597,11 @@ class TimedeltaParser(ParserBase[datetime.timedelta]):
         return datetime.timedelta(seconds=-seconds if negative else seconds)
 
 
+_FLOAT_TYPE_CODES = ("f", "d")
+_CHAR_TYPE_CODES = ("u", "w")
+_WCHAR_TYPE_CODE = "w" if sys.version_info >= (3, 13) else "u"
+
+
 class ArrayParser(ParserBase[array.array]):  # type: ignore[type-arg]
     """
     Parse comma-separated values into an array.array.
@@ -631,20 +637,18 @@ class ArrayParser(ParserBase[array.array]):  # type: ignore[type-arg]
         self.type_code = type_code
         self.sep = sep
 
-    def parse(self, value: str | array.array) -> array.array:  # type: ignore[type-arg]
+    def parse(self, value: ParseInput) -> array.array:  # type: ignore[type-arg]
         if isinstance(value, array.array):
             return value
 
-        parts = [p.strip() for p in value.split(self.sep)]
-
+        parts = load_iterable_items(value, array.array, sep=self.sep)
         code = self.type_code
         if code is None:
             code = self._infer_type_code(parts)
 
         try:
-            parsed = [float(p) for p in parts] if code in ("f", "d") else [int(p) for p in parts]
-            return array.array(code, parsed)
-        except ValueError as e:
+            return array.array(code, [self._convert_item(item, code) for item in parts])
+        except (ValueError, TypeError, OverflowError) as e:
             raise ValueError(
                 fmt_parser_err(value, array.array, f"invalid value for type code '{code}'")
             ) from e
@@ -667,18 +671,33 @@ class ArrayParser(ParserBase[array.array]):  # type: ignore[type-arg]
                 ctypes.c_ulonglong: "Q",  # unsigned long long
                 ctypes.c_float: "f",  # float
                 ctypes.c_double: "d",  # double
-                ctypes.c_wchar: "w",  # unicode character
+                ctypes.c_wchar: _WCHAR_TYPE_CODE,  # unicode character
             }
 
         return cls._CTYPES_MAP
 
-    def _infer_type_code(self, parts: list[str]) -> str:
-        """Infer type code from input values."""
-        for p in parts:
-            if "." in p:
+    def _infer_type_code(self, parts: list[ParseInput]) -> str:
+        for item in parts:
+            if isinstance(item, float) or (isinstance(item, str) and "." in item):
+                return "d"
+            if isinstance(item, (Decimal, Fraction)) and item != int(item):
                 return "d"
 
         return "l"
+
+    def _convert_item(self, item: ParseInput, code: str) -> str | float | int:
+        if code in _CHAR_TYPE_CODES:
+            if not isinstance(item, str):
+                raise TypeError(f"expected a character, got {item!r}")
+
+            return item
+
+        if code in _FLOAT_TYPE_CODES:
+            return float(item)
+        if isinstance(item, float) or (isinstance(item, (Decimal, Fraction)) and item != int(item)):
+            raise TypeError(f"expected an integer, got {item!r}")
+
+        return int(item)
 
 
 class SliceParser(ParserBase[slice]):

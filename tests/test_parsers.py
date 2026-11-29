@@ -525,6 +525,38 @@ def test_parse_kv_mapping_rejects_empty_key_segments(value: str) -> None:
         parsers.parse_kv_mapping(value)
 
 
+def test_array_parser_from_list_and_empty_text() -> None:
+    assert parsers.ArrayParser()([1, 2]) == array.array("l", [1, 2])
+    assert parsers.ArrayParser()([1.5, 2]) == array.array("d", [1.5, 2.0])
+    assert list(parsers.ArrayParser()("")) == []
+
+    with pytest.raises(ValueError, match="invalid value for type code"):
+        parsers.ArrayParser(type_code="l")([1.5])
+
+
+@pytest.mark.parametrize("item", [Decimal("1.5"), Fraction(3, 2)])
+def test_array_parser_rejects_fractional_exact_numbers_for_integer_codes(item) -> None:
+    with pytest.raises(ValueError, match="invalid value for type code"):
+        parsers.ArrayParser(type_code="l")([item])
+
+    assert parsers.ArrayParser()([item]) == array.array("d", [1.5])
+
+
+def test_array_parser_accepts_integral_exact_numbers_for_integer_codes() -> None:
+    parsed = parsers.ArrayParser(type_code="l")([Decimal("2.0"), Fraction(4, 2)])
+    assert parsed == array.array("l", [2, 2])
+
+
+def test_array_parser_c_wchar_parses_characters() -> None:
+    import ctypes
+
+    parser = parsers.ArrayParser(type_code=parsers.ArrayParser.get_type_code(ctypes.c_wchar))
+    assert list(parser("a,b")) == ["a", "b"]
+
+    with pytest.raises(ValueError, match="invalid value for type code"):
+        parser("ab")
+
+
 def test_timedelta_parser_keeps_sign() -> None:
     parser = parsers.TimedeltaParser()
     assert parser("-5") == datetime.timedelta(seconds=-5)
