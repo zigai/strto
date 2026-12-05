@@ -1,6 +1,6 @@
 [project]
 name = "strto"
-version = "0.2.10"
+version = "0.3.0"
 description = "Type-guided parsing library for converting strings to Python objects"
 authors = [{ name = "Žiga Ivanšek", email = "ziga.ivansek@gmail.com" }]
 license = "MIT"
