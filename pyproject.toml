@@ -9,7 +9,6 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["stdl>=0.8.1", "objinspect>=1.0.1", "python-dateutil>=2.9.0"]
 
-
 classifiers = [
     "Typing :: Typed",
     "Operating System :: OS Independent",
