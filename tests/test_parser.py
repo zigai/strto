@@ -91,6 +91,14 @@ class TestInt:
     def test_union_with_float_keeps_fractional_exponent(self, parser: StrToTypeParser):
         assert parser.parse("1e-3", int | float) == 0.001
 
+    def test_union_with_exact_numbers_keeps_fractional(self, parser: StrToTypeParser):
+        assert parser.parse(Decimal("3.7"), int | Decimal) == Decimal("3.7")
+        assert parser.parse(Fraction(7, 2), int | Fraction) == Fraction(7, 2)
+
+    def test_union_with_bool_parses_boolean_text_as_bool(self, parser: StrToTypeParser):
+        assert parser.parse("True", int | bool) is True
+        assert parser.parse("False", float | bool) is False
+
 
 class TestFloat:
     def test_simple(self, parser: StrToTypeParser):
@@ -200,6 +208,10 @@ class TestStr:
 
     def test_list_trims_items(self, parser: StrToTypeParser):
         assert parser.parse(" a , b  ,c ", list[str]) == ["a", "b", "c"]
+
+    def test_decodes_bytes_input(self, parser: StrToTypeParser):
+        assert parser.parse(b"hi", str) == "hi"
+        assert parser.parse(b"hi", str | int) == "hi"
 
 
 class TestList:
@@ -422,6 +434,10 @@ class TestTime:
 class TestTimedelta:
     def test_negative_seconds(self, parser: StrToTypeParser):
         assert parser.parse("-5", datetime.timedelta) == datetime.timedelta(seconds=-5)
+
+    def test_overflow_falls_back_in_union(self, parser: StrToTypeParser):
+        assert parser.parse("1000000000000000", datetime.timedelta | str) == "1000000000000000"
+        assert parser.parse("10**400", float | str) == "10**400"
 
 
 class TestDate:

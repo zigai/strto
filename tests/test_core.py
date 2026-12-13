@@ -215,3 +215,22 @@ def test_unhashable_annotated_metadata(parser: StrToTypeParser) -> None:
     annotated = typing.Annotated[int, {"unit": "s"}]
     assert parser.parse("5", annotated) == 5
     assert parser.is_supported(annotated)
+
+
+def test_parse_none_rejected_for_non_optional_targets(parser: StrToTypeParser) -> None:
+    with pytest.raises(ValueError, match="valid choices"):
+        parser.parse(None, Choice)
+
+    with pytest.raises(ValueError, match="valid choices"):
+        parser.parse(None, typing.Literal["a", "b"])
+
+    with pytest.raises(TypeError, match="unsupported type"):
+        parser.parse(None, bytes)
+
+    with pytest.raises(ValueError, match="valid choices"):
+        parser.parse(json.dumps({"choice": None}), dict[str, Choice])
+
+    with pytest.raises(ValueError, match="valid choices"):
+        parser.parse("[null]", list[typing.Literal["a", "b"]])
+
+    assert parser.parse(None, typing.Literal["a", None]) is None  # noqa: PYI061

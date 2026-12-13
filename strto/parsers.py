@@ -3,12 +3,13 @@ import ast
 import datetime
 import json
 import math
+import re
 import shlex
 import sys
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
@@ -148,7 +149,7 @@ def load_data_from_file(path: str) -> ParseInput:
     return json_load(path)
 
 
-def _decode_text(value: bytes | bytearray, target: TypeAnnotation) -> str:
+def _decode_text(value: bytes | bytearray | memoryview, target: TypeAnnotation) -> str:
     try:
         return bytes(value).decode()
     except UnicodeDecodeError as e:
@@ -324,6 +325,9 @@ class Cast(ParserBase[ParseResultType]):
     def parse(self, value: ParseInput) -> ParseResultType:
         if isinstance(value, self.t):
             return value
+        if self.t is str and isinstance(value, (bytes, bytearray, memoryview)):
+            decoded: Any = _decode_text(value, self.t)
+            return decoded
 
         try:
             constructor: Any = self.t
@@ -490,6 +494,94 @@ _DATETIME_DEFAULTS = (
     datetime.datetime(1904, 1, 1),  # noqa: DTZ001
     datetime.datetime(1908, 2, 15, 1, 1, 1, 1),  # noqa: DTZ001
 )
+_NAMED_TIMEZONES: dict[str, int] = {
+    "UT": 0,
+    "UTC": 0,
+    "GMT": 0,
+    "Z": 0,
+    "WET": 0,
+    "WEST": 3600,
+    "BST": 3600,
+    "CET": 3600,
+    "CEST": 7200,
+    "EET": 7200,
+    "EEST": 10800,
+    "MSK": 10800,
+    "WAT": 3600,
+    "CAT": 7200,
+    "SAST": 7200,
+    "EAT": 10800,
+    "IDT": 10800,
+    "IRST": 12600,
+    "GST": 14400,
+    "PKT": 18000,
+    "IST": 19800,
+    "ICT": 25200,
+    "WIB": 25200,
+    "SGT": 28800,
+    "HKT": 28800,
+    "WITA": 28800,
+    "AWST": 28800,
+    "JST": 32400,
+    "KST": 32400,
+    "WIT": 32400,
+    "ACST": 34200,
+    "ACDT": 37800,
+    "AEST": 36000,
+    "AEDT": 39600,
+    "NZST": 43200,
+    "NZDT": 46800,
+    "SST": -39600,
+    "HST": -36000,
+    "HDT": -32400,
+    "AKST": -32400,
+    "AKDT": -28800,
+    "PST": -28800,
+    "PDT": -25200,
+    "MST": -25200,
+    "MDT": -21600,
+    "CST": -21600,
+    "CDT": -18000,
+    "EST": -18000,
+    "EDT": -14400,
+    "AST": -14400,
+    "ADT": -10800,
+    "NST": -12600,
+    "NDT": -9000,
+    "ART": -10800,
+    "BRT": -10800,
+    "BRST": -7200,
+}
+_ISO_DURATION_RE = re.compile(
+    r"^(?P<sign>[+-])?P"
+    r"(?=\d|T\d)"
+    r"(?:(?P<years>\d+(?:\.\d+)?)Y)?"
+    r"(?:(?P<months>\d+(?:\.\d+)?)M)?"
+    r"(?:(?P<weeks>\d+(?:\.\d+)?)W)?"
+    r"(?:(?P<days>\d+(?:\.\d+)?)D)?"
+    r"(?:T(?=\d)"
+    r"(?:(?P<hours>\d+(?:\.\d+)?)H)?"
+    r"(?:(?P<minutes>\d+(?:\.\d+)?)M)?"
+    r"(?:(?P<seconds>\d+(?:\.\d+)?)S)?"
+    r")?$"
+)
+
+
+def _resolve_tzinfo(tzname: str | None, tzoffset: int | None) -> datetime.tzinfo | None:
+    if tzoffset is not None:
+        if tzoffset == 0 and tzname in (None, "UTC", "Z"):
+            return datetime.UTC
+
+        delta = datetime.timedelta(seconds=tzoffset)
+
+        return datetime.timezone(delta) if tzname is None else datetime.timezone(delta, tzname)
+
+    if tzname is None:
+        return None
+    if tzname in _NAMED_TIMEZONES:
+        return datetime.timezone(datetime.timedelta(seconds=_NAMED_TIMEZONES[tzname]), tzname)
+
+    raise ValueError(f"unknown timezone: {tzname!r}")
 
 
 def _parse_datetime_fields(
@@ -510,7 +602,9 @@ def _parse_datetime_fields(
         raise TypeError(fmt_parser_err(value, target, hint))
 
     try:
-        first, second = (parse(value, default=default) for default in _DATETIME_DEFAULTS)
+        first, second = (
+            parse(value, default=default, tzinfos=_resolve_tzinfo) for default in _DATETIME_DEFAULTS
+        )
     except (ValueError, OverflowError) as e:
         raise ValueError(fmt_parser_err(value, target, hint)) from e
 
@@ -573,14 +667,43 @@ class TimeParser(ParserBase[datetime.time]):
         return parsed.timetz()
 
 
+def _parse_iso_duration(value: str) -> datetime.timedelta | None:
+    match = _ISO_DURATION_RE.match(value)
+    if match is None:
+        return None
+
+    groups = match.groupdict()
+    days = (
+        float(groups["years"] or 0) * 365
+        + float(groups["months"] or 0) * 30
+        + float(groups["days"] or 0)
+    )
+    delta = datetime.timedelta(
+        weeks=float(groups["weeks"] or 0),
+        days=days,
+        hours=float(groups["hours"] or 0),
+        minutes=float(groups["minutes"] or 0),
+        seconds=float(groups["seconds"] or 0),
+    )
+    return -delta if groups["sign"] == "-" else delta
+
+
 class TimedeltaParser(ParserBase[datetime.timedelta]):
     def parse(self, value: ParseInput) -> datetime.timedelta:
         if isinstance(value, datetime.timedelta):
             return value
         if isinstance(value, (int, float)):
-            return datetime.timedelta(seconds=value)
+            return self._build_timedelta(value, value)
         if not isinstance(value, str):
             raise TypeError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT))
+
+        try:
+            iso_delta = _parse_iso_duration(value)
+        except (ValueError, OverflowError) as e:
+            raise ValueError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT)) from e
+
+        if iso_delta is not None:
+            return iso_delta
 
         from stdl.dt import hms_to_seconds
 
@@ -594,7 +717,13 @@ class TimedeltaParser(ParserBase[datetime.timedelta]):
         if seconds is None:
             raise ValueError(fmt_parser_err(value, datetime.timedelta, _TIMEDELTA_HINT))
 
-        return datetime.timedelta(seconds=-seconds if negative else seconds)
+        return self._build_timedelta(-seconds if negative else seconds, value)
+
+    def _build_timedelta(self, seconds: float, original: ParseInput) -> datetime.timedelta:
+        try:
+            return datetime.timedelta(seconds=seconds)
+        except (ValueError, OverflowError) as e:
+            raise ValueError(fmt_parser_err(original, datetime.timedelta, _TIMEDELTA_HINT)) from e
 
 
 _FLOAT_TYPE_CODES = ("f", "d")
@@ -808,6 +937,8 @@ class NumberParser(ParserBase[NumericType]):
             raise ValueError(fmt_parser_err(value, target, "invalid expression or name")) from e
         except ZeroDivisionError as e:
             raise ValueError(fmt_parser_err(value, target, "division by zero")) from e
+        except OverflowError as e:
+            raise ValueError(fmt_parser_err(value, target, "numeric result out of range")) from e
 
         if isinstance(result, bool) or not isinstance(result, (int, float)):
             raise ValueError(  # noqa: TRY004
@@ -840,7 +971,7 @@ class NumberParser(ParserBase[NumericType]):
 
     def _eval_constant_node(self, node: ast.Constant) -> NumericType:
         value = node.value
-        if isinstance(value, (int, float)):
+        if not isinstance(value, bool) and isinstance(value, (int, float)):
             return self._convert_constant(value)
 
         if isinstance(value, str):
@@ -896,7 +1027,13 @@ class IntParser(NumberParser[int]):
                 if literal is None:
                     raise TypeError("numeric literal has no source location")
 
-                number = Decimal(literal)
+                try:
+                    number = Decimal(literal)
+                except InvalidOperation as e:
+                    raise ValueError(
+                        fmt_parser_err(value, int, "numeric result out of range")
+                    ) from e
+
                 if number != number.to_integral_value():
                     raise ValueError(
                         fmt_parser_err(value, int, f"{literal!r} is not a whole number")
@@ -913,6 +1050,12 @@ class IntParser(NumberParser[int]):
         if isinstance(value, int):
             return value
         if isinstance(value, float):
+            raise TypeError(fmt_parser_err(value, int, "looks like a float"))
+        if isinstance(value, Decimal) and (
+            not value.is_finite() or value != value.to_integral_value()
+        ):
+            raise TypeError(fmt_parser_err(value, int, "looks like a float"))
+        if isinstance(value, Fraction) and value.denominator != 1:
             raise TypeError(fmt_parser_err(value, int, "looks like a float"))
         if isinstance(value, str) and value in self.CONSTANTS:
             return self.CONSTANTS[value]
@@ -970,7 +1113,11 @@ class FloatParser(NumberParser[float]):
     }
 
     def parse(self, value: str) -> float:
-        result = self._basic_parse(value)
+        try:
+            result = self._basic_parse(value)
+        except OverflowError as e:
+            raise ValueError(fmt_parser_err(value, float, "numeric result out of range")) from e
+
         if result is not None:
             return self._convert_result(result)
 
@@ -988,7 +1135,12 @@ class FloatParser(NumberParser[float]):
 
     def _convert_result(self, result: float | int) -> float:
         if isinstance(result, (int, float)):
-            return float(result)
+            try:
+                return float(result)
+            except OverflowError as e:
+                raise ValueError(
+                    fmt_parser_err(result, float, "numeric result out of range")
+                ) from e
 
         raise TypeError("expression does not evaluate to a number")
 

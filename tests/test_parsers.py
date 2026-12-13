@@ -674,3 +674,102 @@ def test_bytes_parser_accepts_constructor_inputs(value, expected: bytes) -> None
 def test_bytes_parser_rejects_values_the_constructor_rejects(value) -> None:
     with pytest.raises((TypeError, ValueError), match="could not parse"):
         parsers.BytesParser(bytearray)(value)
+
+
+def test_cast_str_decodes_bytes_like() -> None:
+    caster = parsers.Cast(str)
+    assert caster(b"  hi  ") == "  hi  "
+    assert caster(bytearray(b"hi")) == "hi"
+    assert caster(memoryview(b"hi")) == "hi"
+
+    with pytest.raises(ValueError, match="expected UTF-8 text"):
+        caster(b"\xff")
+
+
+def test_datetime_named_timezones_ignore_host_tz(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    try:
+        for tz_name in ("UTC", "America/New_York", "Europe/London"):
+            monkeypatch.setenv("TZ", tz_name)
+
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+            est = parsers.DatetimeParser()("2024-07-01 12:00:00 EST")
+            edt = parsers.DatetimeParser()("2024-01-15 12:00:00 EDT")
+            cet = parsers.DatetimeParser()("2024-07-01 12:00:00 CET")
+            est_time = parsers.TimeParser()("12:00:00 EST")
+
+            assert est.utcoffset() == datetime.timedelta(hours=-5)
+            assert edt.utcoffset() == datetime.timedelta(hours=-4)
+            assert cet.utcoffset() == datetime.timedelta(hours=1)
+            assert est_time.utcoffset() == datetime.timedelta(hours=-5)
+
+        with pytest.raises(ValueError, match="could not parse"):
+            parsers.DatetimeParser()("2024-07-01 12:00:00 XYZ")
+    finally:
+        monkeypatch.undo()
+
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("PT0S", datetime.timedelta(0)),
+        ("PT5S", datetime.timedelta(seconds=5)),
+        ("-PT23H59M57S", -datetime.timedelta(hours=23, minutes=59, seconds=57)),
+        ("-P1DT3S", -datetime.timedelta(days=1, seconds=3)),
+        ("P10DT2H3M4.56789S", datetime.timedelta(days=10, hours=2, minutes=3, seconds=4.56789)),
+        ("P21D", datetime.timedelta(days=21)),
+        ("P1W", datetime.timedelta(weeks=1)),
+        ("P1M", datetime.timedelta(days=30)),
+        ("P1Y", datetime.timedelta(days=365)),
+        ("-P1Y30DT2H", -datetime.timedelta(days=395, hours=2)),
+        ("P1Y2M3W4DT5H6M7.5S", datetime.timedelta(days=450, seconds=18367, microseconds=500000)),
+    ],
+)
+def test_timedelta_parser_iso_duration(value: str, expected: datetime.timedelta) -> None:
+    assert parsers.TimedeltaParser()(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1000000000000000", 10**20, float("inf"), "inf", "P1000000000D", "P3000000Y", "PT"],
+)
+def test_timedelta_parser_overflow_and_invalid_iso_are_parse_errors(value) -> None:
+    with pytest.raises(ValueError, match="use formats like HH:MM:SS or seconds"):
+        parsers.TimedeltaParser()(value)
+
+
+@pytest.mark.parametrize("value", ["2**1024", "10**400", 10**400])
+def test_float_parser_overflow_is_parse_error(value) -> None:
+    with pytest.raises(ValueError, match="numeric result out of range"):
+        parsers.FloatParser()(value)
+
+
+def test_int_parser_exact_numbers_reject_fractional_and_accept_integral() -> None:
+    parser = parsers.IntParser()
+    assert parser(Decimal("3.0")) == 3
+    assert parser(Fraction(4, 2)) == 2
+
+    for value in (Decimal("3.7"), Decimal("NaN"), Decimal("Infinity"), Fraction(7, 2)):
+        with pytest.raises(TypeError, match="looks like a float"):
+            parser(value)
+
+
+@pytest.mark.parametrize(
+    ("parser", "value"),
+    [
+        (parsers.IntParser(), "True"),
+        (parsers.IntParser(), "False"),
+        (parsers.IntParser(), "True+1"),
+        (parsers.FloatParser(), "True"),
+        (parsers.FloatParser(), "False"),
+    ],
+)
+def test_number_parsers_reject_boolean_literals(parser: parsers.ParserBase, value: str) -> None:
+    with pytest.raises(ValueError, match="invalid expression or name"):
+        parser(value)

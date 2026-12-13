@@ -523,3 +523,28 @@ def test_class_init_optional_parameter_from_null() -> None:
     parser = get_parser(allow_class_init=True)
     assert parser.parse('{"value": null}', Limit).value is None
     assert parser.parse(None, int | None) is None
+
+
+class PJob(pydantic.BaseModel):
+    name: str
+    timeout: datetime.timedelta
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [
+        datetime.timedelta(0),
+        datetime.timedelta(seconds=5),
+        datetime.timedelta(days=-1, seconds=3),
+        datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678900),
+        datetime.timedelta(days=30),
+        datetime.timedelta(days=365),
+        datetime.timedelta(days=-365),
+        datetime.timedelta(days=-396, hours=2, seconds=5, microseconds=123),
+        datetime.timedelta.max,
+    ],
+)
+def test_pydantic_timedelta_json_round_trip(timeout: datetime.timedelta) -> None:
+    job = PJob(name="sync", timeout=timeout)
+    exported = job.model_dump_json()
+    assert get_parser(from_file=False).parse(exported, PJob) == job

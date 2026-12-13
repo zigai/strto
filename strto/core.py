@@ -338,8 +338,6 @@ class StrToTypeParser:
         parsed = self._parse_known_type(value, t)
         if parsed is not _PARSE_MISSING:
             return parsed
-        if value is None:
-            return None
 
         return self._parse_special(value, t)
 
