@@ -302,6 +302,44 @@ class LargeData:
     data: WithY
 
 
+@dataclass
+class SmallIndex:
+    points: dict[str, OnlyX]
+
+
+@dataclass
+class LargeIndex:
+    points: dict[str, WithY]
+
+
+@dataclass
+class SmallRoute:
+    route: tuple[str, OnlyX]
+
+
+@dataclass
+class LargeRoute:
+    route: tuple[str, WithY]
+
+
+@dataclass
+class SmallBatch:
+    data: tuple[str, *tuple[OnlyX, ...], int]
+
+
+@dataclass
+class LargeBatch:
+    data: tuple[str, *tuple[WithY, ...], int]
+
+
+class PSmallIndex(pydantic.BaseModel):
+    groups: dict[str, list[PPoint]]
+
+
+class PLargeIndex(pydantic.BaseModel):
+    groups: dict[str, list[PPoint2]]
+
+
 Ids = pydantic.RootModel[list[int]]
 
 
@@ -426,6 +464,75 @@ def test_model_union_prefers_member_that_accepts_nested_keys() -> None:
         data=WithY(x=1, y=2)
     )
     assert parser.parse('{"data": {"x": 1}}', SmallData | LargeData) == SmallData(data=OnlyX(x=1))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"points": {"a": {"x": 1, "y": 2}}},
+        '{"points": {"a": {"x": 1, "y": 2}}}',
+        "points.a.x=1 points.a.y=2",
+        'points={"a": {"x": 1, "y": 2}}',
+    ],
+)
+def test_union_counts_model_keys_in_mapping_values(value: object) -> None:
+    assert get_parser().parse(value, SmallIndex | LargeIndex) == LargeIndex(
+        points={"a": WithY(1, 2)}
+    )
+
+
+def test_union_mapping_ties_and_failed_members_keep_first_success() -> None:
+    parser = get_parser()
+    assert parser.parse({"points": {}}, SmallIndex | LargeIndex) == SmallIndex({})
+    points = {"a": {"x": 1, "y": "oops"}}
+    assert parser.parse({"points": points}, SmallIndex | LargeIndex) == SmallIndex({"a": OnlyX(1)})
+    assert points == {"a": {"x": 1, "y": "oops"}}
+
+
+def test_union_counts_models_across_mapping_values_and_lists() -> None:
+    data = {"groups": {"first": [], "second": [{"x": 1, "y": 2, "extra": 3}]}}
+    assert get_parser().parse(data, PSmallIndex | PLargeIndex) == PLargeIndex.model_validate(data)
+
+
+def test_union_counts_keys_at_each_tuple_position() -> None:
+    data = {"route": ("west", {"x": 1, "y": 2})}
+    assert get_parser().parse(data, SmallRoute | LargeRoute) == LargeRoute(("west", WithY(1, 2)))
+
+
+def test_union_counts_keys_in_unpacked_tuple() -> None:
+    parser = get_parser()
+    data = {"data": ["east", {"x": 1, "y": 2}, {"x": 3, "y": 4}, 5]}
+    assert parser.parse(data, SmallBatch | LargeBatch) == LargeBatch(
+        ("east", WithY(1, 2), WithY(3, 4), 5)
+    )
+    assert parser.parse({"data": ["east", 5]}, SmallBatch | LargeBatch) == SmallBatch(("east", 5))
+
+
+def test_union_counts_keys_in_inline_json_model() -> None:
+    assert get_parser().parse('data={"x":1,"y":2}', SmallData | LargeData) == LargeData(WithY(1, 2))
+
+
+def test_union_does_not_reinterpret_a_custom_parser_input() -> None:
+    calls: list[str] = []
+
+    def read_point(value: str) -> OnlyX:
+        calls.append(value)
+        return OnlyX(42)
+
+    parser = get_parser()
+    parser.add(OnlyX, read_point)
+    text = '{"x":1,"y":2}'
+    assert parser.parse({"points": {"a": text}}, SmallIndex | LargeIndex) == SmallIndex(
+        {"a": OnlyX(42)}
+    )
+    assert calls == [text]
+
+
+def test_union_counts_inline_json_array_models() -> None:
+    data = 'groups={"a": [{"x": 1, "y": 2}]}'
+    assert get_parser().parse(data, PSmallIndex | PLargeIndex) == PLargeIndex(
+        groups={"a": [PPoint2(x=1, y=2)]}
+    )
 
 
 def test_pydantic_union_field_matches_model_validate() -> None:

@@ -107,6 +107,14 @@ Notes:
 - Use JSON arrays/objects for complex values (e.g., lists of objects).
 - Pydantic support requires pydantic v2 to be installed.
 
+When several models in a union can parse the same mapping, the first one that
+reads every key wins. Otherwise, the parser prefers the model that ignores the
+fewest keys and then the one that reads the most. This includes nested model
+fields inside lists, tuples and dictionary values. For example, given
+`points.home.x=1 points.home.y=2`, a model with `points: dict[str, Point2D]`
+can retain both coordinates even if an earlier model only reads `x`. Ties keep
+the original union order.
+
 Optional: enable parsing for any class by inspecting `__init__` with `objinspect`:
 
 ```python
