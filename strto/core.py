@@ -7,10 +7,11 @@ import dataclasses
 import enum
 import functools
 import inspect
+import json
 import operator
 import sys
 import typing
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any, ClassVar, Generic, Protocol, TypeGuard, TypeVar, get_type_hints, overload
 
 from objinspect import Class, Parameter
@@ -133,6 +134,27 @@ def _tuple_item_types(
             current.extend(nested_tail)
 
     return tuple(head), repeated, tuple(tail)
+
+
+def _tuple_types_for_length(
+    sub_t: tuple[TypeAnnotation, ...], length: int
+) -> tuple[TypeAnnotation, ...]:
+    """Expand tuple annotations the same way for parsing and union key matching."""
+    if len(sub_t) == 1 and unpacked_tuple_args(sub_t[0]) is None:  # tuple[T]
+        return sub_t * length
+
+    head, repeated, tail = _tuple_item_types(sub_t)
+    if repeated is _NO_REPEATED_ITEM:
+        if length != len(head):
+            raise ValueError(f"expected {len(head)} items")
+
+        return head
+
+    fixed = len(head) + len(tail)
+    if length < fixed:
+        raise ValueError(f"expected at least {fixed} items")
+
+    return head + (repeated,) * (length - fixed) + tail
 
 
 def _format_type_for_repr(t: TypeAnnotation) -> str:
@@ -469,26 +491,10 @@ class StrToTypeParser:
         t: type[T],
         sub_t: tuple[TypeAnnotation, ...],
     ) -> tuple[ParsedValue, ...]:
-        if len(sub_t) == 1 and unpacked_tuple_args(sub_t[0]) is None:  # tuple[T]
-            item_t = sub_t[0]
-            return tuple(self.parse(item, item_t) for item in parts)
-
         try:
-            head, repeated, tail = _tuple_item_types(sub_t)
-        except TypeError as e:
-            raise TypeError(fmt_parser_err(value, t, str(e))) from e
-
-        if repeated is _NO_REPEATED_ITEM:  # fixed-length tuple
-            if len(parts) != len(head):
-                raise ValueError(fmt_parser_err(value, t, f"expected {len(head)} items"))
-
-            item_types = head
-        else:
-            fixed = len(head) + len(tail)
-            if len(parts) < fixed:
-                raise ValueError(fmt_parser_err(value, t, f"expected at least {fixed} items"))
-
-            item_types = (*head, *[repeated] * (len(parts) - fixed), *tail)
+            item_types = _tuple_types_for_length(sub_t, len(parts))
+        except (TypeError, ValueError) as e:
+            raise type(e)(fmt_parser_err(value, t, str(e))) from e
 
         return tuple(
             self.parse(item, item_t) for item, item_t in zip(parts, item_types, strict=True)
@@ -574,8 +580,16 @@ class StrToTypeParser:
 
     def _nested_key_match(self, value: ParseInput, t: TypeAnnotation) -> _KeyMatch | None:
         parser, t = self._resolve_type(t)
-        if parser is not None:
+        if parser is not None or t in _PASSTHROUGH_TYPES:
             return None
+        # Key/value input keeps inline JSON verbatim. Inspect its structure
+        # without running a field parser or loading a file a second time.
+        if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return None
+
         if is_union_type(t):
             matches = [
                 match
@@ -583,22 +597,41 @@ class StrToTypeParser:
                 if (match := self._nested_key_match(value, member_t)) is not None
             ]
             return min(matches, key=lambda match: (match.ignored, -match.matched), default=None)
+
+        return self._container_key_match(value, t)
+
+    def _container_key_match(self, value: ParseInput, t: TypeAnnotation) -> _KeyMatch | None:
+        """Follow the value type of a mapping or each position of a sequence."""
         if isinstance(value, Mapping):
+            if is_generic_alias(t) and is_mapping_type(type_origin(t)):
+                item_types = self._mapping_item_types(type_origin(t), type_args(t))
+                if item_types is not None:
+                    _, value_type = item_types
+                    return self._items_key_match((item, value_type) for item in value.values())
+
             return self._key_match(value, t)
         if isinstance(value, (list, tuple)) and is_generic_alias(t):
-            return self._items_key_match(value, t)
+            base_t = type_origin(t)
+            sub_t = type_args(t)
+            if base_t is tuple:
+                try:
+                    positions = _tuple_types_for_length(sub_t, len(value))
+                except (TypeError, ValueError):
+                    # An unselected branch of a nested union may have a different shape.
+                    return None
+
+                return self._items_key_match(zip(value, positions, strict=True))
+            if len(sub_t) == 1 and not is_mapping_type(base_t):
+                return self._items_key_match((item, sub_t[0]) for item in value)
 
         return None
 
-    def _items_key_match(self, items: list | tuple, t: TypeAnnotation) -> _KeyMatch | None:
-        sub_t = type_args(t)
-        homogeneous = len(sub_t) == 1 or (len(sub_t) == 2 and sub_t[1] is Ellipsis)
-        if is_mapping_type(type_origin(t)) or not homogeneous:
-            return None
-
+    def _items_key_match(
+        self, items: Iterable[tuple[ParseInput, TypeAnnotation]]
+    ) -> _KeyMatch | None:
         total: _KeyMatch | None = None
-        for item in items:
-            match = self._nested_key_match(item, sub_t[0])
+        for item, item_t in items:
+            match = self._nested_key_match(item, item_t)
             if match is not None:
                 total = total or _KeyMatch()
                 total.add(match)
