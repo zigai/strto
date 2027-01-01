@@ -14,7 +14,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
 
-from strto.utils import ParseInput, TypeAnnotation, fmt_parser_err
+from objinspect.typing import is_mapping_type, type_args
+
+from strto.utils import ParseInput, TypeAnnotation, fmt_parser_err, unwrap_type
 
 ParseResultType = TypeVar("ParseResultType")
 ParseResultType_co = TypeVar("ParseResultType_co", covariant=True)
@@ -140,13 +142,26 @@ def parse_kv_mapping(value: str) -> KVMapping:
     return mapping
 
 
-def load_data_from_file(path: str) -> ParseInput:
-    from stdl.fs import json_load, yaml_load
+def _load_json(text: str, target: TypeAnnotation) -> ParseInput:
+    item_types = type_args(target)
+    if is_mapping_type(target):
+        item_types = item_types[1:]  # JSON object keys are always strings.
+
+    # Keep the original digits until the exact number parser converts each value.
+    if item_types and all(unwrap_type(t) in (Decimal, Fraction, Ellipsis) for t in item_types):
+        return json.loads(text, parse_float=str)
+
+    return json.loads(text)
+
+
+def load_data_from_file(path: str, target: TypeAnnotation = None) -> ParseInput:
+    """Load YAML or JSON, keeping JSON decimals as text for exact numeric collections."""
+    from stdl.fs import yaml_load
 
     if path.endswith((".yaml", ".yml")):
         return yaml_load(path)
 
-    return json_load(path)
+    return _load_json(Path(path).read_text(encoding="utf-8"), target)
 
 
 def _decode_text(value: bytes | bytearray | memoryview, target: TypeAnnotation) -> str:
@@ -164,12 +179,12 @@ def _existing_file_path(text: str, value: ParseInput, target: TypeAnnotation) ->
     return path
 
 
-def _load_json_array(text: str) -> list[ParseInput] | None:
+def _load_json_array(text: str, target: TypeAnnotation) -> list[ParseInput] | None:
     if not text.startswith("["):
         return None
 
     try:
-        loaded = json.loads(text)
+        loaded = _load_json(text, target)
     except ValueError:
         return None
 
@@ -190,14 +205,14 @@ def _read_iterable_file(
     sep: str,
 ) -> list[ParseInput]:
     if path.endswith((".json", ".yaml", ".yml")):
-        data = load_data_from_file(path)
+        data = load_data_from_file(path, target)
         if not isinstance(data, list):
             raise TypeError(fmt_parser_err(value, target, "expected list in file"))
 
         return data
 
     text = Path(path).read_text(encoding="utf-8").strip()
-    loaded = _load_json_array(text)
+    loaded = _load_json_array(text, target)
     if loaded is not None:
         return loaded
 
@@ -231,7 +246,7 @@ def load_iterable_items(
             path = _existing_file_path(text, value, target)
             return _read_iterable_file(path, value, target, sep)
 
-        loaded = _load_json_array(text)
+        loaded = _load_json_array(text, target)
         if loaded is not None:
             return loaded
 
@@ -266,14 +281,14 @@ def load_mapping_value(
 
     text = value.strip()
     if from_file and text.startswith(FROM_FILE_PREFIX):
-        data = load_data_from_file(_existing_file_path(text, value, target))
+        data = load_data_from_file(_existing_file_path(text, value, target), target)
         if not isinstance(data, Mapping):
             raise TypeError(fmt_parser_err(value, target, "expected mapping in file"))
 
         return data
 
     try:
-        parsed = json.loads(text)
+        parsed = _load_json(text, target)
     except ValueError as e:
         if text.startswith("{"):
             raise ValueError(fmt_parser_err(value, target, "invalid JSON object")) from e
