@@ -186,6 +186,36 @@ class TestDecimal:
         assert parser.parse(0.1, Decimal) == Decimal("0.1")
 
 
+class TestExactJsonNumbers:
+    @pytest.mark.parametrize("number_type", [Decimal, Fraction])
+    def test_array(self, parser: StrToTypeParser, number_type):
+        values = parser.parse("[1e-400, 1.0000000000000001]", list[number_type])
+        assert values == [number_type("1e-400"), number_type("1.0000000000000001")]
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    def test_mapping(self, parser: StrToTypeParser, tmp_path: pathlib.Path, from_file: bool):
+        text = '{"amount": 9007199254740993.0}'
+        if from_file:
+            path = tmp_path / "amounts.json"
+            path.write_text(text, encoding="utf-8")
+            text = f"@{path}"
+
+        amounts = parser.parse(text, dict[str, Decimal])
+        assert amounts == {"amount": Decimal("9007199254740993.0")}
+
+    @pytest.mark.parametrize("name", ["values.json", "values.txt"])
+    def test_array_file(self, parser: StrToTypeParser, tmp_path: pathlib.Path, name: str):
+        path = tmp_path / name
+        path.write_text("[0.1200]", encoding="utf-8")
+        values = parser.parse(f"@{path}", tuple[Decimal, ...])
+        assert str(values[0]) == "0.1200"
+
+    def test_default_float(self, parser: StrToTypeParser):
+        assert isinstance(parser.parse("[1.25]", list)[0], float)
+        mapping = parser.parse('{"1": 1.25}', dict[Decimal, object])
+        assert isinstance(mapping[Decimal(1)], float)
+
+
 class TestBytearray:
     def test_from_text(self, parser: StrToTypeParser):
         assert parser.parse("abc", bytearray) == bytearray(b"abc")
